@@ -67,12 +67,14 @@ class TestStatementShares:
         assert inc["weightedAverageShsOutDil"] == 14_602e6
         assert inc["sharesOutstanding"] == 14_480e6
 
-    def test_fallbacks_when_filer_tags_no_weighted_counts(self):
+    def test_absent_weighted_counts_do_not_use_ending_or_basic_share_substitutes(self):
         inc = sec_to_fmp_statements(self._res(shares_outstanding=100.0))["income"]
-        assert inc["weightedAverageShsOut"] == inc["weightedAverageShsOutDil"] == 100.0
+        assert inc["weightedAverageShsOut"] is None
+        assert inc["weightedAverageShsOutDil"] is None
         inc = sec_to_fmp_statements(self._res(weighted_shares_basic=90.0,
                                               shares_outstanding=100.0))["income"]
-        assert inc["weightedAverageShsOutDil"] == 90.0  # no dilution data → basic
+        assert inc["weightedAverageShsOut"] == 90.0
+        assert inc["weightedAverageShsOutDil"] is None
 
     def test_ga_is_not_a_copy_of_sga(self):
         inc = sec_to_fmp_statements(self._res(sga_expense=7_459e6))["income"]
@@ -248,15 +250,17 @@ class TestQ4BasisBreak:
 # ─── splits ──────────────────────────────────────────────────────────────────
 
 class TestSplitAdjust:
-    def test_older_rows_restated_to_newest_share_basis(self):
+    def test_clean_share_ratio_does_not_authorize_restatement(self):
         new = {"metrics": {"eps_diluted": 2.94, "weighted_shares_diluted": 24_804e6},
                "filing_info": {"report_date": "2025-01-26"}}
         old = {"metrics": {"eps_diluted": 11.93, "weighted_shares_diluted": 2_494e6},
                "filing_info": {"report_date": "2024-01-28"}}
         _split_adjust([new, old])
-        assert old["metrics"]["eps_diluted"] == pytest.approx(1.193)
-        assert old["metrics"]["weighted_shares_diluted"] == pytest.approx(24_940e6)
-        assert old["split_factor"] == 10
+        assert old["metrics"]["eps_diluted"] == 11.93
+        assert old["metrics"]["weighted_shares_diluted"] == 2_494e6
+        assert old.get("split_factor", 1) == 1
+        assert old["share_basis"] == "reported_in_source_filing"
+        assert old["validation"][-1]["rule"] == "share_basis_change_unverified"
         assert new["metrics"]["eps_diluted"] == 2.94
 
     def test_ordinary_issuance_is_not_a_split(self):
@@ -284,7 +288,7 @@ def test_tagged_equity_is_not_overwritten_with_assets_minus_liabilities():
                                      {"stockholders_equity": 0.99, "total_liabilities": 0.99}) is None
     weak = _try_repair_balance_sheet(m, 46.0e9, 24.1e9, 8.67e9,
                                      {"stockholders_equity": 0.6, "total_liabilities": 0.99})
-    assert weak == {"stockholders_equity": pytest.approx(21.9e9)}
+    assert weak is None  # Weak provenance cannot justify manufacturing parent equity.
 
 
 class TestEbitda:
@@ -361,8 +365,8 @@ def test_cover_shares_sum_classes_and_skip_20f():
 def test_predecessor_facts_merge():
     from sec_mcp.sec_client import _merge_company_facts
     succ = {"cik": 2115436, "facts": {"us-gaap": {"Revenues": {"units": {"USD": [{"accn": "new", "val": 1}]}}}}}
-    pred = {"cik": 34088, "facts": {"us-gaap": {"Revenues": {"units": {"USD": [{"accn": "old", "val": 2}]}},
-                                                "Assets": {"units": {"USD": [{"accn": "old", "val": 3}]}}}}}
+    pred = {"cik": 34088, "facts": {"us-gaap": {"Revenues": {"units": {"USD": [{"accn": "old", "val": 2, "end": "2026-06-30"}]}},
+                                                "Assets": {"units": {"USD": [{"accn": "old", "val": 3, "end": "2026-06-30"}]}}}}}
     m = _merge_company_facts(succ, pred)
     assert [x["accn"] for x in m["facts"]["us-gaap"]["Revenues"]["units"]["USD"]] == ["new", "old"]
     assert "Assets" in m["facts"]["us-gaap"] and m["cik"] == 2115436

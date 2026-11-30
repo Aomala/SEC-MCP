@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 
 from sec_mcp.chat_app import SECTOR_UNIVERSE
+from sec_mcp.extraction_version import EXTRACTION_VERSION
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +48,9 @@ def get_cached_ticker_count() -> int:
     try:
         client = supabase_cache._get_client()
         res = (client.table("financial_cache").select("ticker")
-               .eq("data_type", "financials").limit(5000).execute())
+               .eq("data_type", "financials")
+               .like("cache_key", f"{EXTRACTION_VERSION}|%")
+               .limit(5000).execute())
         count = len({r["ticker"] for r in (res.data or [])})
     except Exception as exc:
         log.debug("cached ticker count failed: %s", exc)

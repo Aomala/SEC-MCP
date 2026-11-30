@@ -42,7 +42,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -571,7 +571,9 @@ def health():
     MUST respond instantly — never block on DB/network calls.
     Railway kills containers that don't pass health checks quickly.
     """
-    return {"status": "ok"}
+    from sec_mcp.release_integrity import integrity_release
+
+    return {"status": "ok", "integrity": integrity_release()}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1584,220 +1586,70 @@ iframe{{border:0;width:100%;height:100%;display:block}}</style></head><body>
     return HTMLResponse(html, headers={"Cache-Control": "public, max-age=86400"})
 
 
-def _seg_cache_fresh(cached: dict | None, *, dimensional_needs_axis: bool) -> bool:
-    """Serve a cached segment blob only if it predates none of the fixes:
-    meta must exist, text-parsed blobs must be post-fix (textParse marker for
-    geo; the segments endpoint dropped that source entirely), dimensional
-    blobs must carry segmentsAxis (product/service-first contract), and
-    meta.currency must be a clean ISO code (a brief prod window cached
-    edgartools unit refs like "U_USD", which break Intl.NumberFormat).
-    """
-    if not cached or not cached.get("meta"):
+def _seg_cache_fresh(cached: dict | None, *, dimensional_needs_axis: bool, period: str = "annual", ticker: str | None = None, expected_cik: str | None = None) -> bool:
+    from sec_mcp.graph.segment_contract import verified_segment_payload
+    if not isinstance(cached, dict) or cached.get("source") != "sec_xbrl_dimensions" or cached.get("ticker") != ticker:
         return False
-    meta = cached["meta"]
-    ccy = meta.get("currency")
-    if ccy and not re.fullmatch(r"[A-Z]{3}", str(ccy)):
-        return False
-    src = cached.get("source")
-    if src == "sec_filing_text":
-        return bool(meta.get("textParse"))
-    if dimensional_needs_axis and src == "sec_xbrl_dimensions":
-        return bool(meta.get("segmentsAxis"))
-    return True
+    key = "segments" if dimensional_needs_axis else "geographic_segments"
+    return verified_segment_payload(cached, ticker, period, key, expected_cik=expected_cik) is not None
+
+
+def _verified_segment_response(ticker: str, period: str, *, geographic: bool):
+    from sec_mcp import supabase_cache
+    from sec_mcp.graph.segment_contract import normalized_cik, verified_segment_payload
+    from sec_mcp.graph.segments import get_dimensional_segments
+    from sec_mcp.sec_client import get_sec_client
+    if period not in {"annual", "quarter", "quarterly"}:
+        raise HTTPException(status_code=400, detail="period must be annual or quarter")
+    period = "annual" if period == "annual" else "quarter"
+    tk = ticker.upper()
+    key = "geographic_segments" if geographic else "segments"
+    data_type = "geo_segments" if geographic else "product_segments"
+    try:
+        expected_cik = normalized_cik(get_sec_client().resolve_cik(tk, prefer_current=True))
+        if not expected_cik:
+            raise ValueError("Unresolved issuer CIK")
+    except Exception:
+        return {"ticker": tk, key: [], "source": "unavailable", "meta": {
+            "requestedPeriod": period, "availability": "unavailable",
+            "reason": "Requested company identity could not be resolved exactly"}}
+    cached = supabase_cache.get_cached(tk, data_type, period)
+    if _seg_cache_fresh(cached, dimensional_needs_axis=not geographic, period=period, ticker=tk, expected_cik=expected_cik):
+        return cached
+    form = "10-K" if period == "annual" else "10-Q"
+    dims = None
+    try:
+        dims = get_dimensional_segments(tk, form_type=form)
+        result = verified_segment_payload(dims, tk, period, key, expected_cik=expected_cik)
+        if result is not None:
+            supabase_cache.set_cached(tk, data_type, result, period)
+            return result
+        meta = (dims or {}).get("source_meta") or {}
+        reason = "No verified same-period, same-currency reconciled segment view"
+    except Exception as exc:
+        log.warning("Verified segment extraction unavailable for %s: %s", tk, exc)
+        meta = {}
+        reason = "Primary segment extraction unavailable"
+    # Never relabel annual companyfacts, filing text or an unproven FMP array
+    # as the requested standalone quarter. No cache write for unavailable data.
+    return {"ticker": tk, key: [], "source": "unavailable",
+        "verifiedFacts": ((dims or {}).get("verifiedFacts") or {}).get(key, []),
+        "meta": {**meta, "requestedPeriod": period, "requestedForm": form,
+        "availability": "unavailable", "chartEligible": False,
+        "verifiedFactsBasis": "Individual period/scope facts only; not an additive chart",
+        "reason": reason}}
 
 
 @app.get("/api/geo-revenue/{ticker}")
 def get_geo_revenue(ticker: str, period: str = "annual"):
-    """Geographic revenue breakdown — SEC XBRL first (truth), filing text second, FMP fallback.
-
-    Priority:
-      1. XBRL segment data from SEC companyfacts (authoritative)
-      2. Filing text parsing from 10-K/20-F (rich detail in tables)
-      3. FMP API (structured but less detailed, may differ from filings)
-    """
-    tk = ticker.upper()
-
-    # Check Supabase cache; _seg_cache_fresh self-heals stale blob shapes
-    from sec_mcp import supabase_cache
-    cached = supabase_cache.get_cached(tk, "geo_segments", period)
-    if _seg_cache_fresh(cached, dimensional_needs_axis=False):
-        return cached
-
-    # Map the requested period to the source filing form (annual → 10-K/20-F,
-    # quarter → 10-Q/6-K). The XBRL helper handles the FPI fallback.
-    seg_form = "10-Q" if period in ("quarter", "quarterly") else "10-K"
-    fb_meta = {"formType": seg_form, "fiscalPeriod": None, "fiscalYear": None,
-               "reportDate": None, "accession": None, "currency": None}
-
-    # 1. PRIMARY: dimensional XBRL from the filing itself (companyfacts
-    # strips dimensions, so this is the only authoritative segment source)
-    try:
-        from sec_mcp.graph.segments import get_dimensional_segments
-        dims = get_dimensional_segments(tk, form_type=seg_form)
-        if dims and len(dims.get("geographic_segments") or []) >= 2:
-            result = {"ticker": tk,
-                      "geographic_segments": dims["geographic_segments"],
-                      "source": "sec_xbrl_dimensions",
-                      "meta": dims.get("source_meta")}
-            supabase_cache.set_cached(tk, "geo_segments", result, period)
-            return result
-    except Exception as exc:
-        log.warning("dimensional geo extraction failed for %s: %s", tk, exc)
-
-    # 1b. companyfacts-derived segment concepts (works for filers that tag
-    # geography as separate concepts rather than dimensions)
-    try:
-        data = extract_financials(tk, include_segments=True)
-        if data:
-            geo = (data.get("segments") or {}).get("geographic_segments", [])
-            if len(geo) >= 2:
-                fb_meta["currency"] = data.get("reporting_currency")
-                result = {"ticker": tk, "geographic_segments": geo,
-                          "source": "sec_xbrl", "meta": fb_meta}
-                supabase_cache.set_cached(tk, "geo_segments", result, period,
-                                          ttl=86400)
-                return result
-    except Exception as exc:
-        log.warning("XBRL geo extraction failed for %s: %s", tk, exc)
-
-    # 2. SECONDARY: Parse geographic tables from actual filing text
-    try:
-        from sec_mcp.financials import _parse_geo_from_filing_text
-
-        filing_result = _handle_filing_text(tk, section="financial_statements", form_type=seg_form)
-        text = filing_result.get("text", "")
-        total_rev = None
-        try:
-            d = extract_financials(tk)
-            total_rev = (d or {}).get("metrics", {}).get("revenue")
-        except Exception:
-            pass
-
-        geo = _parse_geo_from_filing_text(text, total_revenue=total_rev)
-        if geo and len(geo) >= 2:
-            # textParse marks a post-fix text result — the cache-read miss on
-            # sec_filing_text only targets blobs cached while dimensional
-            # extraction was broken in prod (edgartools missing from image)
-            result = {"ticker": tk, "geographic_segments": geo,
-                      "source": "sec_filing_text",
-                      "meta": {**fb_meta, "textParse": True}}
-            supabase_cache.set_cached(tk, "geo_segments", result, period,
-                                      ttl=86400)
-            return result
-    except Exception as e:
-        log.warning("Filing text geo parsing failed for %s: %s", tk, e)
-
-    # 3. FALLBACK: FMP API (may not match SEC filings exactly)
-    try:
-        from sec_mcp.fmp_client import get_geo_segments
-        from sec_mcp.fmp_client import is_available as fmp_ok
-        if fmp_ok():
-            fmp_data = get_geo_segments(tk, period=period)
-            if fmp_data and fmp_data[0].get("segments"):
-                current = fmp_data[0]["segments"]
-                geo_formatted = [
-                    {"segment": s["name"], "value": s["value"]}
-                    for s in current
-                ]
-                result = {
-                    "ticker": tk,
-                    "geographic_segments": geo_formatted,
-                    "history": fmp_data,
-                    "source": "fmp_fallback",
-                    "meta": fb_meta,
-                }
-                supabase_cache.set_cached(tk, "geo_segments", result, period,
-                                          ttl=86400)
-                return result
-    except Exception as exc:
-        log.debug("FMP geo fallback failed for %s: %s", tk, exc)
-
-    return {"ticker": tk, "geographic_segments": [], "source": "none", "meta": fb_meta}
+    """Verified same-period geographic revenue, or explicit unavailability."""
+    return _verified_segment_response(ticker, period, geographic=True)
 
 
 @app.get("/api/segments/{ticker}")
 def get_segments(ticker: str, period: str = "annual"):
-    """Revenue segments — SEC XBRL first (truth), filing text second, FMP fallback."""
-    tk = ticker.upper()
-
-    # Check Supabase cache; _seg_cache_fresh self-heals stale blob shapes
-    from sec_mcp import supabase_cache
-    cached = supabase_cache.get_cached(tk, "product_segments", period)
-    if _seg_cache_fresh(cached, dimensional_needs_axis=True):
-        return cached
-
-    # Map the requested period to the source filing form (annual → 10-K/20-F,
-    # quarter → 10-Q/6-K). The XBRL helper handles the FPI fallback.
-    seg_form = "10-Q" if period in ("quarter", "quarterly") else "10-K"
-
-    # 1. PRIMARY: dimensional XBRL from the filing itself (companyfacts
-    # strips dimensions — this is the only authoritative segment source;
-    # the old text-scrape fallback served income-statement rows as
-    # "segments" for filers like MSFT)
-    try:
-        from sec_mcp.graph.segments import get_dimensional_segments
-        dims = get_dimensional_segments(tk, form_type=seg_form)
-        if dims and len(dims.get("segments") or []) >= 2:
-            # segments already carry per-segment pct; meta says which filing
-            result = {"ticker": tk, "segments": dims["segments"],
-                      "source": "sec_xbrl_dimensions",
-                      "meta": dims.get("source_meta")}
-            supabase_cache.set_cached(tk, "product_segments", result, period)
-            return result
-    except Exception as exc:
-        log.warning("dimensional segment extraction failed for %s: %s", tk, exc)
-
-    # Best-effort meta for the fallback paths — at minimum the form we targeted
-    # so the response shape is consistent with the primary path.
-    fb_meta = {"formType": seg_form, "fiscalPeriod": None, "fiscalYear": None,
-               "reportDate": None, "accession": None, "currency": None}
-
-    # 1b. companyfacts-derived segment concepts
-    try:
-        data = extract_financials(tk, include_segments=True)
-        if data:
-            segs = (data.get("segments") or {}).get("revenue_segments", [])
-            if len(segs) >= 2:
-                fb_meta["currency"] = data.get("reporting_currency")
-                result = {"ticker": tk, "segments": segs, "source": "sec_xbrl",
-                          "meta": fb_meta}
-                supabase_cache.set_cached(tk, "product_segments", result, period,
-                                          ttl=86400)
-                return result
-    except Exception as exc:
-        log.warning("XBRL segment extraction failed for %s: %s", tk, exc)
-
-    # NOTE: the filing-text segment parser was removed from this chain — it
-    # served income-statement rows ("Operating Income", "Cost of revenue") as
-    # "segments" whenever the real extractors failed, and those results got
-    # cached and shipped to Fineas. Structured FMP data is a safer last resort.
-
-    # 2. FALLBACK: FMP API
-    try:
-        from sec_mcp.fmp_client import get_product_segments
-        from sec_mcp.fmp_client import is_available as fmp_ok
-        if fmp_ok():
-            fmp_data = get_product_segments(tk, period=period)
-            if fmp_data and fmp_data[0].get("segments"):
-                current = fmp_data[0]["segments"]
-                seg_formatted = [
-                    {"segment": s["name"], "value": s["value"]}
-                    for s in current
-                ]
-                result = {
-                    "ticker": tk,
-                    "segments": seg_formatted,
-                    "history": fmp_data,
-                    "source": "fmp_fallback",
-                    "meta": fb_meta,
-                }
-                supabase_cache.set_cached(tk, "product_segments", result, period,
-                                          ttl=86400)
-                return result
-    except Exception as exc:
-        log.debug("FMP segment fallback failed for %s: %s", tk, exc)
-
-    return {"ticker": tk, "segments": [], "source": "none", "meta": fb_meta}
+    """Verified same-period product/business revenue, or explicit unavailability."""
+    return _verified_segment_response(ticker, period, geographic=False)
 
 
 @app.get("/api/financials-history/{ticker}")

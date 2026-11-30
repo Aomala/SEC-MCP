@@ -58,6 +58,12 @@ _CIK_OVERRIDES: dict[str, str] = {}
 _PREDECESSOR_CIKS: dict[str, tuple[str, ...]] = {
     "0002115436": ("0000034088",),  # ExxonMobil Holdings ← Exxon Mobil Corp
 }
+_PREDECESSOR_EVIDENCE = {
+    ("0002115436", "0000034088"): {
+        "lastPeriodEnd": "2026-06-30",
+        "sourceUrl": "https://www.sec.gov/Archives/edgar/data/2115436/000119312526291990/d71068d8k12b.htm",
+    },
+}
 
 # Forms whose cover-page share count is in the same units as the US quote.
 # (20-F/40-F covers count ordinary shares; the quote is per ADR.)
@@ -134,6 +140,52 @@ def is_quarterly_form(form_type: str) -> bool:
     return form_type in _QUARTERLY_FORMS
 
 
+_REPORT_DATE_ANCHORS = frozenset({
+    "Assets", "Liabilities", "StockholdersEquity", "Equity",
+    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+    "Revenue", "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
+    "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss",
+    "NetCashProvidedByUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivities",
+})
+
+
+def _financial_period_end(facts: pd.DataFrame, form_type: str) -> pd.Timestamp | None:
+    """Infer historical period ends from financial contexts, never max(any fact).
+
+    Cover shares, acquisition dates and subsequent-event balances can occur
+    after year-end. A period needs at least two distinct financial anchors;
+    otherwise we leave metadata unresolved for the submissions lookup.
+    """
+    if facts.empty or not {"concept", "end"}.issubset(facts.columns):
+        return None
+    frame = facts[facts["concept"].isin(_REPORT_DATE_ANCHORS)].copy()
+    if frame.empty:
+        return None
+    ends = pd.to_datetime(frame["end"], errors="coerce")
+    starts = pd.to_datetime(frame.get("start", pd.Series(index=frame.index, dtype=object)), errors="coerce")
+    days = (ends - starts).dt.days
+    duration_ok = days.between(340, 400) if is_annual_form(form_type) else days.between(65, 295)
+    frame["_financial_flow"] = starts.notna() & duration_ok
+    frame = frame[ends.notna() & (starts.isna() | duration_ok)]
+    if frame.empty:
+        return None
+    counts = frame.groupby("end")["concept"].nunique()
+    supported = counts[counts >= 2]
+    if supported.empty:
+        return None
+    # A full-duration financial flow anchors the actual reporting endpoint.
+    # Comparative years can contain MORE tags, so row count is not recency.
+    flow_ends = set(frame.loc[frame["_financial_flow"], "end"])
+    flow_supported = supported[supported.index.isin(flow_ends)]
+    if not flow_supported.empty:
+        return pd.Timestamp(max(flow_supported.index))
+    # Balance-only historical filings require consensus rather than max(any).
+    strongest = supported[supported == supported.max()]
+    return pd.Timestamp(max(strongest.index))
+
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  Cache helper
 # ═══════════════════════════════════════════════════════════════════════════
@@ -155,18 +207,43 @@ class _CacheEntry:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _merge_company_facts(primary: dict, other: dict) -> dict:
-    """Union two companyfacts payloads (successor first, predecessor appended).
+    """Merge only documented predecessor periods into the current registrant.
 
-    Facts carry their own accession, so the two registrants' filings stay
-    distinguishable; the same (start, end, accn) can't appear in both.
+    A former parent may continue filing after a reorganization. Its later
+    subsidiary accounts must never become the successor's consolidated facts.
     """
     if not other or not other.get("facts"):
         return primary
-    if not primary or not primary.get("facts"):
-        return other
-    merged = {**primary, "facts": {}}
-    for tax in set(primary["facts"]) | set(other["facts"]):
-        a, b = primary["facts"].get(tax, {}), other["facts"].get(tax, {})
+    successor = str(primary.get("cik", "")).zfill(10)
+    predecessor = str(other.get("cik", "")).zfill(10)
+    evidence = _PREDECESSOR_EVIDENCE.get((successor, predecessor))
+    if not evidence:
+        return primary
+    historical = {}
+    for tax, concepts in other["facts"].items():
+        historical[tax] = {}
+        for concept, payload in concepts.items():
+            units = {}
+            for unit, facts in payload.get("units", {}).items():
+                kept = []
+                for fact in facts:
+                    end = fact.get("end")
+                    try:
+                        valid_date = date.fromisoformat(str(end)).isoformat() == end
+                    except (TypeError, ValueError):
+                        valid_date = False
+                    if valid_date and end <= evidence["lastPeriodEnd"]:
+                        kept.append({**fact, "_sourceCik": predecessor})
+                if kept:
+                    units[unit] = kept
+            if units:
+                historical[tax][concept] = {**payload, "units": units}
+    primary_facts = primary.get("facts") or {}
+    merged = {**primary, "facts": {}, "_lineageEvidence": {
+        "successorCik": successor, "predecessorCik": predecessor, **evidence,
+    }}
+    for tax in set(primary_facts) | set(historical):
+        a, b = primary_facts.get(tax, {}), historical.get(tax, {})
         out = {}
         for concept in set(a) | set(b):
             ca, cb = a.get(concept), b.get(concept)
@@ -342,11 +419,14 @@ class SECClient:
         self._tickers_cache = _CacheEntry(merged)
         return merged
 
-    def resolve_cik(self, ticker_or_cik: str) -> str:
+    def resolve_cik(self, ticker_or_cik: str, *, prefer_current: bool = False) -> str:
         """Resolve a ticker symbol or CIK number to a zero-padded CIK string.
 
         Accepts: "AAPL", "320193", "0000320193"
         Returns: "0000320193" (10-digit zero-padded)
+        prefer_current=True bypasses historical registrant overrides when
+        selecting a current filing; historical companyfacts callers retain
+        the existing default behavior.
 
         Falls back to trying the submissions endpoint directly for CIK-like
         inputs that aren't in the tickers file (some foreign filers, etc.).
@@ -362,7 +442,7 @@ class SECClient:
             return clean.zfill(10)
 
         # Reorg/holdco overrides take precedence over SEC's ticker file
-        override = _CIK_OVERRIDES.get(clean)
+        override = None if prefer_current else _CIK_OVERRIDES.get(clean)
         if override:
             return override.zfill(10)
 
@@ -377,21 +457,33 @@ class SECClient:
         if entry:
             return str(entry["cik_str"]).zfill(10)
 
-        # Try removing common suffixes and re-checking
-        for suffix in ("-A", "-B", ".A", ".B", "/A", "/B"):
-            alt = clean.rstrip(suffix)
-            if alt != clean:
-                entry = tickers_map.get(alt)
-                if entry:
-                    return str(entry["cik_str"]).zfill(10)
+        # Normalize only an explicit share-class delimiter. rstrip() treats
+        # its argument as a set of characters and can alter a real symbol.
+        for delimiter in ("-", ".", "/"):
+            if delimiter in clean:
+                base, share_class = clean.rsplit(delimiter, 1)
+                if base and share_class in {"A", "B"}:
+                    equivalents = [
+                        tickers_map.get(base + separator + share_class)
+                        for separator in ("-", ".", "/")
+                    ]
+                    ciks = {str(entry["cik_str"]).zfill(10)
+                            for entry in equivalents if entry}
+                    if len(ciks) == 1:
+                        return ciks.pop()
 
-        # Last resort: try partial ticker match (e.g. "BRK" → "BRK-B")
-        for key, val in tickers_map.items():
-            if key.startswith("CIK:"):
-                continue
-            if key.startswith(clean) and len(key) - len(clean) <= 2:
-                log.info("Fuzzy ticker match: '%s' → '%s'", clean, key)
-                return str(val["cik_str"]).zfill(10)
+        # A bare issuer symbol may name multiple explicit share classes only
+        # when every matching class identifies the same SEC registrant.
+        # Never prefix-match another issuer: retired BK must not become BKNG.
+        class_ciks = {
+            str(entry["cik_str"]).zfill(10)
+            for key, entry in tickers_map.items()
+            if any(key == clean + separator + share_class
+                   for separator in ("-", ".", "/")
+                   for share_class in ("A", "B"))
+        }
+        if len(class_ciks) == 1:
+            return class_ciks.pop()
 
         raise ValueError(
             f"Could not resolve '{ticker_or_cik}' to a CIK number. "
@@ -827,13 +919,14 @@ class SECClient:
                                 "fp": fact.get("fp"),
                                 "units": unit_name,
                                 "taxonomy": tax,
+                                "source_entity_cik": fact.get("_sourceCik", cik),
                             })
                 if tax_rows:
                     if not rows:
                         used_taxonomy = tax
                     rows.extend(tax_rows)
-                    if tax == taxonomy and len(tax_rows) > 10:
-                        break
+                    # Keep IFRS and US-GAAP together; a small convenience
+                    # taxonomy does not establish the statement taxonomy.
 
             if used_taxonomy and used_taxonomy != taxonomy:
                 log.info("Using %s taxonomy for %s (requested %s was empty)",
@@ -855,7 +948,14 @@ class SECClient:
         if form_type is not None:
             df = df[df["form"] == form_type]
         if accession is not None:
-            df = df[df["accn"] == accession]
+            df = df[df["accn"] == accession].copy()
+            from sec_mcp.core.filing_policy import reviewed_filing_policy
+            policy = reviewed_filing_policy(cik, accession)
+            df.attrs.update({k: v for k, v in policy.items()
+                             if k in {"reporting_currency", "revenue_concept"}})
+            if policy:
+                df.attrs["reviewed_filing_policy"] = policy
+            df.attrs["accession"] = accession
         return df
 
     # ── Periodic filing index (derived from companyfacts) ─────────────
@@ -875,9 +975,9 @@ class SECClient:
         (accn, form, filed, period end) for every fact ever reported, so the
         full periodic-filing history comes from data already in hand.
 
-        report_date = the latest fact period-end in the filing (the fiscal
-        period end). Amendments (e.g. 10-K/A) are separate accessions and are
-        included when their form matches exactly.
+        Report dates use exact-accession submissions metadata or supported
+        financial contexts, excluding post-period event/share facts. The
+        current-main FPI form/financial-duration filters remain in force.
         """
         try:
             df = self.get_facts_dataframe(ticker_or_cik, taxonomy="all" if form_type == "6-K" else "us-gaap")
@@ -914,15 +1014,28 @@ class SECClient:
         if sub.empty:
             return []
 
+        submission_periods = {}
+        try:
+            recent = self._get_submissions(self.resolve_cik(ticker_or_cik)).get("filings", {}).get("recent", {})
+            for acc, end in zip(recent.get("accessionNumber", []), recent.get("reportDate", []), strict=False):
+                parsed = pd.to_datetime(end, errors="coerce")
+                if pd.notna(parsed):
+                    submission_periods[str(acc)] = parsed
+        except Exception as exc:
+            log.debug("Submission period metadata unavailable: %s", exc)
+
         results: list[FilingMetadata] = []
-        grouped = sub.groupby("accn").agg(
-            report=("end", "max"), filed=("filed", "min"), form=("form", "first"))
-        for accn, row in grouped.iterrows():
-            report = row["report"]
-            filed = row["filed"]
+        for accn, frame in sub.groupby("accn"):
+            filed = pd.to_datetime(frame["filed"], errors="coerce").min()
+            report = submission_periods.get(str(accn))
+            actual_form = frame["form"].iloc[0]
+            if report is None:
+                report = _financial_period_end(frame, actual_form)
+            if report is None or (pd.notna(filed) and report > filed):
+                continue
             results.append(FilingMetadata(
                 accession_number=str(accn),
-                form_type=row["form"],
+                form_type=actual_form,
                 filing_date=str(filed.date()) if pd.notna(filed) else "",
                 report_date=str(report.date()) if pd.notna(report) else "",
             ))

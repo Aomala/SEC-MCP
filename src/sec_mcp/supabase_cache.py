@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sec_mcp.config import get_config
+from sec_mcp.extraction_version import EXTRACTION_VERSION, NUMERICAL_CACHE_TYPES
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +128,11 @@ def _version_of(value: Any) -> int:
 def _cache_key(ticker: str, data_type: str, period: str = "annual",
                date_from: str = "", date_to: str = "") -> str:
     """Build a unique cache key."""
-    return f"{ticker.upper()}|{data_type}|{period}|{date_from}|{date_to}"
+    key = f"{ticker.upper()}|{data_type}|{period}|{date_from}|{date_to}"
+    # All shared readers (including stale-while-revalidate/legacy-period
+    # fallbacks) must reject pre-integrity numerical outputs. Old rows remain
+    # intact for audit; no migration or destructive cache clear is required.
+    return f"{EXTRACTION_VERSION}|{key}" if data_type in NUMERICAL_CACHE_TYPES else key
 
 
 def get_entry(

@@ -1,223 +1,338 @@
-"""Dimensional segment extraction from per-filing XBRL.
+"""Revenue dimensions with exact periods, units, and dimensional contexts.
 
-companyfacts strips ALL dimensional facts by design, so true segment
-breakdowns (business segments, product lines, geography) only exist in the
-filing's own XBRL instance. edgartools exposes them via dimension queries —
-this is the authoritative source the filing-text scraper was approximating
-(and sometimes getting badly wrong: income-statement rows served as
-"segments").
-
-Results are cached in-process per (cik, form) for the session; the heavy
-XBRL parse is also reused by the calc-tree graph (edgartools caches the
-filing internally).
+Period end alone cannot distinguish a quarter from YTD. Display labels cannot
+distinguish customer geography from origin geography or a consolidated figure
+from a subtotal. Ambiguous contexts and unreconciled partitions fail closed.
 """
-
 from __future__ import annotations
 
+import copy
+import datetime as dt
 import logging
+import math
 import re
 import threading
+from decimal import Decimal, InvalidOperation
 
 from sec_mcp.config import get_config
 
 log = logging.getLogger(__name__)
-
-# Revenue concepts to look for on each axis, in preference order
+EXTRACTOR_VERSION = "segments-context-v5"
 _REVENUE_CONCEPTS = (
     "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
     "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax",
-    "us-gaap:Revenues",
-    "us-gaap:SalesRevenueNet",
+    "us-gaap:Revenues", "us-gaap:SalesRevenueNet",
+    "us-gaap:RevenuesNetOfInterestExpense",
+    "ifrs-full:RevenueFromContractsWithCustomers", "ifrs-full:Revenue",
 )
-
-# Axes that express each segment kind
 _BUSINESS_AXES = ("us-gaap_StatementBusinessSegmentsAxis",)
 _PRODUCT_AXES = ("srt_ProductOrServiceAxis",)
-_GEO_AXES = (
-    "srt_StatementGeographicalAxis",
-    "us-gaap_StatementGeographicalAxis",
-)
-
-# Labels that signal a breakdown is GEOGRAPHIC (some filers' reportable
-# segments ARE regions — Apple's are Americas/Europe/Greater China/etc.)
+_GEO_AXES = ("srt_StatementGeographicalAxis", "us-gaap_StatementGeographicalAxis",
+             "ifrs-full_GeographicalAreasAxis")
 _GEO_WORDS = ("americas", "europe", "china", "japan", "asia", "united states",
               "international", "emea", "apac", "canada", "rest of", "domestic",
               "foreign", "other countries", "latin america", "middle east")
-
-
-def _looks_geographic(rows: list[dict]) -> bool:
-    if not rows:
-        return False
-    hits = sum(1 for r in rows
-               if any(w in r["segment"].lower() for w in _GEO_WORDS))
-    return hits >= max(2, len(rows) // 2)
-
-# Member labels that are totals/eliminations, not real segments
-_EXCLUDE_LABELS = ("total", "elimination", "consolidat", "reconcil",
-                   "intersegment", "corporate and other unallocated")
-
-# Generic product-vs-service members (us-gaap ProductMember/ServiceMember and
-# friends). Some filers (MSFT) tag this coarse split on ProductOrServiceAxis
-# ALONGSIDE their detailed product lines — two complete partitions of the same
-# revenue, which double-counts the total and halves every pct.
-_GENERIC_TYPE_LABELS = frozenset({
-    "product", "products", "service", "services", "service and other",
-    "services and other", "product and other", "products and services",
-})
-
-
-def _drop_generic_type_partition(rows: list[dict]) -> list[dict]:
-    """Drop the coarse Product/Service partition when it duplicates the
-    detailed members (both partitions sum to the same total). Sum equality is
-    the guard: a genuinely generic-labeled segment (Apple's 'Services') won't
-    match the rest of the rows' sum, so it survives.
-    """
-    generic = [r for r in rows
-               if r["segment"].strip().lower() in _GENERIC_TYPE_LABELS]
-    detail = [r for r in rows if r not in generic]
-    if generic and len(detail) >= 2:
-        gsum = sum(r["value"] for r in generic)
-        dsum = sum(r["value"] for r in detail)
-        if gsum and abs(gsum - dsum) / gsum < 0.02:
-            return detail
-    return rows
-
-_cache: dict[tuple, dict | None] = {}
+_cache: dict[tuple, dict] = {}
 _lock = threading.Lock()
 
 
-def _xbrl_for(ticker: str, form_type: str):
-    """Return (filing, xbrl) for the latest filing of form_type, or (None, None).
-
-    Callers need the filing object for its accession/form and the xbrl for
-    facts + entity_info (fiscal period, report date).
-    """
-    import edgar
-    edgar.set_identity(get_config().edgar_identity)
-    company = edgar.Company(ticker)
-    # amendments=False: an -/A refiling (TSLA's 2026 10-K/A) often carries
-    # partial XBRL with no revenue facts at all — segment extraction needs
-    # the original filing's full instance
-    filing = company.get_filings(form=form_type, amendments=False).latest(1)
-    if filing is None:
-        return None, None
-    return filing, filing.xbrl()
+def _qname(value):
+    return str(value or "").replace(":", "_", 1)
 
 
-def _axis_breakdown(facts, axes: tuple[str, ...]) -> tuple[list[dict], str | None]:
-    """Latest-period revenue breakdown along the first axis that has data.
-
-    Returns (rows, currency) where currency is the ISO code from the facts'
-    unit_ref (e.g. "USD", "EUR" for FPIs) or None if undetectable.
-    """
-    for axis in axes:
-        for concept in _REVENUE_CONCEPTS:
-            try:
-                df = (facts.query().by_dimension(axis)
-                      .by_concept(concept).to_dataframe())
-            except Exception:
-                continue
-            if df is None or df.empty or "period_end" not in df.columns:
-                continue
-            latest = df[df["period_end"] == df["period_end"].max()]
-            # Currency rides on the fact's unit_ref; normalize to an ISO code.
-            # The ref format varies by edgartools version ("usd" vs "u_usd" vs
-            # "U_iso4217:USD") — keep only the token after the last _ or :
-            currency = None
-            if "unit_ref" in latest.columns:
-                units = latest["unit_ref"].dropna()
-                if not units.empty:
-                    raw = re.split(r"[_:]", str(units.iloc[0]))[-1].upper()
-                    currency = raw if re.fullmatch(r"[A-Z]{3}", raw) else None
-            rows = []
-            for _, r in latest.iterrows():
-                label = str(r.get("label") or "").strip()
-                val = r.get("numeric_value")
-                if not label or val is None or val <= 0:
-                    continue
-                if any(x in label.lower() for x in _EXCLUDE_LABELS):
-                    continue
-                rows.append({"segment": label, "value": float(val)})
-            # Dedup labels (same member can appear in multiple contexts)
-            seen: dict[str, dict] = {}
-            for row in rows:
-                cur = seen.get(row["segment"])
-                if cur is None or row["value"] > cur["value"]:
-                    seen[row["segment"]] = row
-            rows = sorted(seen.values(), key=lambda x: -x["value"])
-            rows = _drop_subtotals(rows)
-            rows = _drop_generic_type_partition(rows)
-            if len(rows) >= 2:
-                total = sum(r["value"] for r in rows)
-                for r in rows:
-                    r["pct"] = round(100 * r["value"] / total, 1)
-                return rows, currency
-    return [], None
-
-
-def _drop_subtotals(rows: list[dict]) -> list[dict]:
-    """Remove parent subtotal members that double-count their children.
-
-    Apple's ProductOrServiceAxis carries 'Products' (= iPhone + Mac + iPad +
-    Wearables) alongside the detail members. A member is a subtotal when some
-    subset (>=2) of the OTHER members sums to its value within 0.1%; checked
-    largest-first with brute-force subset sums (axes have <=10 members).
-
-    The tolerance is deliberately tight: true XBRL subtotals sum exactly
-    (same instance, same rounding), while unrelated members can land close by
-    coincidence — TSLA's China + Other international is within 0.9% of its
-    United States revenue, which a 1% window wrongly ate.
-    """
-    from itertools import combinations
-
-    rows = list(rows)
-    i = 0
-    while i < len(rows) and len(rows) > 2:
-        target = rows[i]["value"]
-        others = [r["value"] for j, r in enumerate(rows) if j != i]
-        if len(others) <= 10:
-            found = False
-            for k in range(2, len(others) + 1):
-                for combo in combinations(others, k):
-                    s = sum(combo)
-                    if s and abs(s - target) / target < 0.001:
-                        found = True
-                        break
-                if found:
-                    break
-            if found:
-                rows.pop(i)
-                continue
-        i += 1
-    return rows
-
-
-def _consolidated_revenue(ticker: str, report_date: str | None, form_type: str) -> float | None:
-    """The filing's consolidated (undimensioned) revenue for the same period,
-    from companyfacts — the denominator segment coverage is measured against."""
-    if not report_date:
-        return None
+def _date(value):
     try:
-        import pandas as pd
+        return dt.date.fromisoformat(str(value)[:10]).isoformat()
+    except (TypeError, ValueError):
+        return None
 
-        from sec_mcp.sec_client import get_sec_client
-        df = get_sec_client().get_facts_dataframe(ticker)
-        if df is None or df.empty:
-            return None
-        end = pd.to_datetime(str(report_date)[:10], errors="coerce")
-        lo, hi = (80, 100) if form_type in ("10-Q", "6-K") else (340, 400)
-        dur = (pd.to_datetime(df["end"], errors="coerce") - pd.to_datetime(df["start"], errors="coerce")).dt.days
-        near = df[((pd.to_datetime(df["end"], errors="coerce") - end).abs() <= pd.Timedelta(days=4))
-                  & dur.between(lo, hi)]
+
+def _present(value):
+    return value is not None and not (isinstance(value, float) and math.isnan(value))
+
+
+def _number(value):
+    try:
+        result = Decimal(str(value))
+        return result if result.is_finite() else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _currency(row):
+    if row.get("_monetary_unit_valid") is False:
+        return None
+    # Prefer currency resolved by edgartools from the actual unit measure.
+    currency = row.get("currency")
+    if _present(currency) and re.fullmatch(r"[A-Za-z]{3}", str(currency)):
+        return str(currency).upper()
+    match = re.fullmatch(r"(?:(?:u_|U_)?(?:iso4217:)?)([A-Za-z]{3})",
+                         str(row.get("unit_ref") or ""))
+    return match.group(1).upper() if match else None
+
+
+def _dimensions(row):
+    result = {}
+    for key, value in row.items():
+        if str(key).startswith("dim_") and _present(value):
+            if not isinstance(value, str) or not value:
+                return None
+            result[_qname(str(key)[4:])] = _qname(value)
+    if row.get("is_dimensioned") and not result:
+        return None  # A member label does not prove a complete context.
+    return result
+
+
+def _in_period(row, report_date, period_kind):
+    start, end = _date(row.get("period_start")), _date(row.get("period_end"))
+    if not start or end != report_date:
+        return False
+    days = (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days + 1
+    low, high = (300, 400) if period_kind == "annual" else (75, 105)
+    return low <= days <= high
+
+
+def _precision(row):
+    """Half a reported rounding unit; missing precision supplies no allowance."""
+    try:
+        decimals = int(row.get("decimals"))
+        return Decimal(10) ** -decimals / 2 if -15 <= decimals <= 15 else Decimal(0)
+    except (TypeError, ValueError, OverflowError):
+        return Decimal(0)
+
+
+def _same_value(records):
+    values = {_number(row.get("numeric_value")) for row in records}
+    return None not in values and len(values) == 1
+
+
+def _member_label(row, member):
+    for field in ("dimension_member_label", "member_label", "dimension_label"):
+        value = row.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.replace("[Member]", "").strip()
+    local = re.sub(r"(Member|Domain)$", "", member.split("_", 1)[-1])
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", local)
+
+
+def _hierarchy(facts):
+    """Definition-linkbase parent/child evidence, never inferred from sums."""
+    parser = getattr(getattr(facts, "xbrl", None), "parser", None)
+    domains = getattr(parser, "domains", {}) or {}
+    return {_qname(parent): {_qname(child) for child in getattr(domain, "members", [])}
+            for parent, domain in domains.items()}
+
+
+def _presentation_networks(facts):
+    """Keep SEC presentation edges scoped to their original extended role."""
+    parser = getattr(getattr(facts, "xbrl", None), "parser", None)
+    trees = getattr(parser, "presentation_trees", {}) or {}
+    result = []
+    for role, tree in trees.items():
+        nodes = getattr(tree, "all_nodes", {}) or {}
+        edges = {_qname(key): {_qname(child) for child in getattr(node, "children", [])}
+                 for key, node in nodes.items()}
+        result.append({"role": str(role), "edges": edges})
+    return result
+
+
+def _structural_partition(members, axis, concept, networks):
+    """Prove one consistent role-scoped frontier of current reported members.
+
+    A numeric sum is not hierarchy evidence. Every current member must be
+    reachable under the exact axis in a role that also presents this revenue
+    concept. Selected parents form an antichain and cover each current member
+    exactly once. Conflicting qualifying roles fail closed.
+    """
+    candidates = []
+    for network in networks or []:
+        edges = network.get("edges") or {}
+        if axis not in edges or concept not in edges:
+            continue
+        def descendants(root, edges=edges):
+            seen, visiting = set(), set()
+            def visit(node):
+                if node in visiting:
+                    raise ValueError("Cyclic presentation hierarchy")
+                if node in seen:
+                    return
+                visiting.add(node)
+                for child in edges.get(node, ()):
+                    visit(child)
+                visiting.remove(node)
+                seen.add(node)
+            visit(root)
+            return seen - {root}
+        try:
+            reachable = descendants(axis)
+            if not set(members).issubset(reachable):
+                continue
+            closure = {member: descendants(member) for member in members}
+        except ValueError:
+            return {"status": "unproved", "reason": "Cyclic role-scoped hierarchy"}
+        selected = {member for member in members
+                    if not any(member in closure[parent] for parent in members if parent != member)}
+        if any(closure[left] & closure[right] for left in selected for right in selected if left != right):
+            return {"status": "unproved", "reason": "Overlapping presentation branches, including unreported descendants"}
+        if not selected or any(sum(member == parent or member in closure[parent] for parent in selected) != 1
+                               for member in members):
+            return {"status": "unproved", "reason": "Overlapping presentation branches"}
+        candidates.append({"role": network.get("role"), "selected": selected})
+    if not candidates:
+        return {"status": "unproved", "reason": "No same-role axis/concept/member hierarchy evidence"}
+    if len({tuple(sorted(c["selected"])) for c in candidates}) != 1:
+        return {"status": "unproved", "reason": "Conflicting role-scoped member frontiers"}
+    return {"status": "proved", "axis": axis, "concept": concept,
+            "roleURIs": sorted({c["role"] for c in candidates}),
+            "selectedMembers": sorted(candidates[0]["selected"]),
+            "reportedMembers": sorted(members),
+            "method": "Same-role axis reachability, antichain and unique coverage of current reported members"}
+
+
+def _coarse_partition(members, hierarchy):
+    """Keep reported parents; drop only linkbase-proven descendants.
+
+    A coarse parent avoids assuming every descendant was tagged. Without
+    hierarchy evidence an overlapping partition fails reconciliation instead.
+    """
+    descendants = set()
+    for parent in members:
+        pending, visited = list(hierarchy.get(parent, ())), {parent}
+        while pending:
+            child = pending.pop()
+            if child in visited:
+                if child == parent:
+                    return None
+                continue
+            visited.add(child)
+            if child in members:
+                descendants.add(child)
+            pending.extend(hierarchy.get(child, ()))
+    return {member: rows for member, rows in members.items() if member not in descendants}
+
+
+def _unavailable(reason, **metadata):
+    return {"rows": [], "currency": None, "status": "unavailable", "reason": reason, **metadata}
+
+
+def _axis_view(records, axes, *, report_date, period_kind, hierarchy=None, currency=None, networks=None):
+    if not report_date or period_kind not in {"annual", "quarterly"}:
+        return _unavailable("Requested filing date or duration is unavailable")
+    hierarchy = hierarchy or {}
+    for axis in axes:
+        axis = _qname(axis)
         for concept in _REVENUE_CONCEPTS:
-            hit = near[near["concept"].astype(str).str.endswith(concept.split(":")[-1])]
-            hit = hit[hit["concept"].astype(str).str.split(":").str[-1] == concept.split(":")[-1]]
-            if not hit.empty:
-                hit = hit.sort_values("filed")
-                return float(hit["value"].iloc[-1])
-    except Exception as exc:
-        log.debug("consolidated revenue lookup failed for %s: %s", ticker, exc)
-    return None
+            concept = _qname(concept)
+            relevant = [row for row in records if _qname(row.get("concept")) == concept
+                        and _in_period(row, report_date, period_kind)]
+            tagged = [row for row in relevant if axis in (_dimensions(row) or {})]
+            if not tagged:
+                continue
+            # Never collapse additional business, consolidation, origin,
+            # customer, scenario, or typed dimensions into a display label.
+            exact = [row for row in tagged if set(_dimensions(row) or {}) == {axis}]
+            if not exact:
+                return _unavailable("Only qualified or multi-axis contexts are available", axis=axis, concept=concept)
+            if any(_currency(row) is None for row in exact):
+                return _unavailable("Unresolved monetary unit", axis=axis, concept=concept)
+            units = {_currency(row) for row in exact}
+            if currency:
+                exact = [row for row in exact if _currency(row) == currency]
+                if not exact:
+                    return _unavailable("No facts in the requested native currency", axis=axis, concept=concept)
+            elif len(units) != 1:
+                return _unavailable("Multiple currencies require an explicit native currency", axis=axis, concept=concept)
+            native = currency or next(iter(units))
+            contexts = {(_date(row.get("period_start")), row.get("entity_identifier")) for row in exact}
+            if len(contexts) != 1:
+                return _unavailable("Conflicting duration starts or reporting entities", axis=axis, concept=concept)
+            start, entity = next(iter(contexts))
+            totals = [row for row in relevant if _dimensions(row) == {}
+                      and _date(row.get("period_start")) == start
+                      and row.get("entity_identifier") == entity and _currency(row) == native]
+            if not totals or not _same_value(totals):
+                return _unavailable("Missing or conflicting same-context reported total", axis=axis, concept=concept)
+            total = _number(totals[0].get("numeric_value"))
+            if total is None or total <= 0:
+                return _unavailable("Reported total is not a positive monetary value", axis=axis, concept=concept)
+            members = {}
+            for row in exact:
+                members.setdefault(_dimensions(row)[axis], []).append(row)
+            if any(not _same_value(duplicates) for duplicates in members.values()):
+                return _unavailable("Conflicting duplicate member facts", axis=axis, concept=concept)
+            structure = _structural_partition(members, axis, concept, networks)
+            if axis == "srt_ProductOrServiceAxis" and any(re.search(
+                r"(IncomeFromEquityAffiliates|EquityInEarnings|OtherIncome|OperatingIncome|NetIncome|ProfitLoss|IncomeTax|PensionBenefits|OtherRevenueInterest|SalesAndOtherOperatingRevenue)Member$",
+                member.split("_", 1)[-1]) for member in members):
+                structure = {"status": "unproved", "reason": "Income-statement components do not establish product/service segments"}
+            if structure["status"] == "proved":
+                members = {member: members[member] for member in structure["selectedMembers"]}
+            # Negative/zero facts may be genuine reconciling categories.
+            amount = sum((_number(rows[0]["numeric_value"]) for rows in members.values()), Decimal(0))
+            tolerance = max(Decimal(1), _precision(totals[0]) + sum(
+                (_precision(rows[0]) for rows in members.values()), Decimal(0)))
+            output, labels = [], set()
+            for member, duplicates in members.items():
+                row = duplicates[0]
+                label = _member_label(row, member)
+                if label.casefold() in labels:
+                    return _unavailable("Different members share a display label", axis=axis, concept=concept)
+                labels.add(label.casefold())
+                value = _number(row["numeric_value"])
+                output.append({"segment": label, "value": float(value),
+                               "pct": round(float(value / total * 100), 1),
+                               "currency": native, "periodStart": start,
+                               "periodEnd": report_date, "periodBasis": period_kind,
+                               "sourceConcept": concept, "sourceAxis": axis,
+                               "sourceMember": member,
+                               "sourceContexts": sorted({str(r.get("context_ref")) for r in duplicates
+                                                         if r.get("context_ref")}),
+                               "remainingDimensions": {},
+                               "sourceEntityCik": str(int(entity)).zfill(10) if str(entity).isdigit() else None})
+            output = sorted(output, key=lambda row: (-row["value"], row["sourceMember"]))
+            if abs(amount - total) > tolerance:
+                return _unavailable("Incomplete or overlapping member set; reported total does not reconcile",
+                                    axis=axis, concept=concept, totalRevenue=float(total),
+                                    breakdownSum=float(amount), currency=native,
+                                    verifiedFacts=output, chartEligible=False, structuralProof=structure)
+            return {"rows": output, "verifiedFacts": output,
+                    "chartEligible": structure["status"] == "proved", "structuralProof": structure,
+                    "currency": native, "status": "available", "reason": None,
+                    "axis": axis, "concept": concept, "periodStart": start,
+                    "periodEnd": report_date, "periodBasis": period_kind,
+                    "totalRevenue": float(total), "breakdownSum": float(amount),
+                    "reconciles": True, "percentageBasis": "Same-concept reported total",
+                    "roundingTolerance": float(tolerance)}
+    return _unavailable("No exact-period revenue facts on the requested axis")
+
+
+def _raw_records(facts):
+    # to_dataframe() deduplicates upstream. execute() preserves conflicts.
+    records = [dict(row) for row in facts.query().execute()]
+    units = getattr(getattr(facts, "xbrl", None), "units", None)
+    if units is not None:
+        for row in records:
+            unit = units.get(row.get("unit_ref")) or {}
+            measure = unit.get("measure", "")
+            # edgartools' currency field also resolves the numerator of a
+            # per-share unit. Revenue requires a simple monetary unit.
+            valid = unit.get("type") == "simple" and bool(
+                re.fullmatch(r"iso4217:[A-Za-z]{3}", str(measure)))
+            row["_monetary_unit_valid"] = valid
+            row["currency"] = measure.split(":")[-1].upper() if valid else None
+    return records
+
+
+def _axis_breakdown(facts, axes, *, report_date=None, period_kind=None, currency=None):
+    """Compatibility wrapper; missing period metadata fails closed."""
+    view = _axis_view(_raw_records(facts), axes, report_date=_date(report_date),
+                      period_kind=period_kind, hierarchy=_hierarchy(facts), currency=currency)
+    return view["rows"], view["currency"]
+
+
+def _looks_geographic(rows):
+    return len(rows) >= 2 and all(any(word in row["segment"].lower() for word in _GEO_WORDS)
+                                 for row in rows)
 
 
 def _apply_coverage(rows: list[dict], total: float | None) -> dict:
@@ -239,93 +354,107 @@ def _apply_coverage(rows: list[dict], total: float | None) -> dict:
     check = "ok" if 0.98 <= coverage <= 1.02 else ("partial" if coverage < 0.98 else "exceeds_total")
     return {"coverage": round(coverage, 4), "sumCheck": check}
 
+def _xbrl_for(ticker, form_type):
+    import edgar
+    edgar.set_identity(get_config().edgar_identity)
+    filing = edgar.Company(ticker).get_filings(form=form_type, amendments=False).latest(1)
+    return (filing, filing.xbrl()) if filing is not None else (None, None)
+
 
 def get_dimensional_segments(ticker: str, form_type: str = "10-K") -> dict | None:
-    """{'segments': [...], 'geographic_segments': [...], 'source_meta': {...}}
-    from the latest filing's dimensional XBRL, or None when unavailable.
+    """Verified dimensions, or empty views with explicit availability reasons.
 
-    `segments` is the product/service-type revenue split
-    (srt_ProductOrServiceAxis), falling back to reportable business segments
-    only when no product axis is tagged; `geographic_segments` is the
-    geographic split. `source_meta.segmentsAxis`/`geographyAxis` record which
-    axis each actually came from.
-
-    `form_type` defaults to "10-K" (the annual path is unchanged). Pass "10-Q"
-    for the latest quarterly breakdown. Foreign private issuers are handled via
-    get_form_alternatives (10-K→20-F, 10-Q→6-K), so an FPI request resolves to
-    the right filing and `source_meta.formType` reports what was actually used.
-
-    `source_meta` describes the SOURCE filing the segments came from:
-    {formType, fiscalPeriod, fiscalYear, reportDate, accession, currency,
-    segmentsAxis, geographyAxis}.
+    Existing segment/value/pct fields remain intact. Additional provenance
+    records the duration, native currency and revenue definition for each view.
     """
-    from sec_mcp.sec_client import get_form_alternatives
+    from sec_mcp.sec_client import get_form_alternatives, get_sec_client
 
-    key = (ticker.upper(), form_type)
-    with _lock:
-        if key in _cache:
-            return _cache[key]
-    result: dict | None = None
+    period = "quarterly" if form_type in {"10-Q", "10-Q/A", "6-K"} else "annual"
     try:
-        # Try the requested form first, then its FPI equivalent (20-F/6-K).
-        filing = x = None
-        for ft in get_form_alternatives(form_type):
-            filing, x = _xbrl_for(ticker.upper(), ft)
-            if x is not None:
+        raw_cik = get_sec_client().resolve_cik(ticker.upper(), prefer_current=True)
+        if not str(raw_cik).isdigit():
+            return None
+        expected_cik = str(int(raw_cik)).zfill(10)
+        filing = xbrl = None
+        for alternative in get_form_alternatives(form_type):
+            filing, xbrl = _xbrl_for(int(expected_cik), alternative)
+            if xbrl is not None:
                 break
-        if x is not None:
-            biz, ccy_biz = _axis_breakdown(x.facts, _BUSINESS_AXES)
-            prod, ccy_prod = _axis_breakdown(x.facts, _PRODUCT_AXES)
-            geo, ccy_geo = _axis_breakdown(x.facts, _GEO_AXES)
-
-            # The two breakdowns we serve are product/service type and
-            # geography. srt_ProductOrServiceAxis is the primary "segments"
-            # answer; the business axis only stands in when no product axis
-            # is tagged AND it isn't just regions (some filers' reportable
-            # segments ARE regions — Apple's are Americas/Europe/Greater
-            # China/… — those belong under geography, not product).
-            biz_is_geo = _looks_geographic(biz)
-            geo_axis = "geographic" if geo else None
-            if not geo and biz_is_geo:
-                geo = biz
-                geo_axis = "business"
-            segs = prod or ([] if biz_is_geo else biz)
-            segs_axis = "product" if prod else ("business" if segs else None)
-
-            if segs or geo:
-                # Build provenance from the filing actually used. entity_info
-                # carries fiscal period/year; the filing object the accession.
-                ei = getattr(x, "entity_info", None) or {}
-                result = {
-                    "segments": segs,
-                    "geographic_segments": geo,
-                    "source": "sec_xbrl_dimensions",
-                    "source_meta": {
-                        "formType": getattr(x, "document_type", None)
-                                    or getattr(filing, "form", None),
-                        "fiscalPeriod": ei.get("fiscal_period"),
-                        "fiscalYear": ei.get("fiscal_year"),
-                        "reportDate": str(getattr(x, "period_of_report", "")
-                                          or getattr(filing, "report_date", "")) or None,
-                        "accession": getattr(filing, "accession_no", None),
-                        # currency rides on the segment facts (USD/EUR/…)
-                        "currency": ccy_prod or ccy_geo or ccy_biz,
-                        # which XBRL axis each breakdown actually came from
-                        "segmentsAxis": segs_axis,
-                        "geographyAxis": geo_axis,
-                    },
-                }
-                meta = result["source_meta"]
-                total = _consolidated_revenue(ticker.upper(), meta.get("reportDate"),
-                                              meta.get("formType") or form_type)
-                seg_cov, geo_cov = _apply_coverage(segs, total), _apply_coverage(geo, total)
-                meta["totalRevenue"] = total
-                meta["segmentsCoverage"], meta["segmentsSumCheck"] = seg_cov["coverage"], seg_cov["sumCheck"]
-                meta["geographyCoverage"], meta["geographySumCheck"] = geo_cov["coverage"], geo_cov["sumCheck"]
+        if xbrl is None:
+            return None
+        info = getattr(xbrl, "entity_info", None) or {}
+        end = _date(getattr(xbrl, "period_of_report", None) or getattr(filing, "report_date", None))
+        accession = str(getattr(filing, "accession_no", "") or "")
+        key = (EXTRACTOR_VERSION, expected_cik, ticker.upper(), form_type, period, accession, end)
+        if accession:
+            with _lock:
+                if key in _cache:
+                    return copy.deepcopy(_cache[key])
+        records, hierarchy = _raw_records(xbrl.facts), _hierarchy(xbrl.facts)
+        networks = _presentation_networks(xbrl.facts)
+        records = [row for row in records if str(row.get("entity_identifier", "")).isdigit()
+                   and str(int(row["entity_identifier"])).zfill(10) == expected_cik]
+        views = {name: _axis_view(records, axes, report_date=end, period_kind=period, hierarchy=hierarchy, networks=networks)
+                 for name, axes in (("business", _BUSINESS_AXES), ("product", _PRODUCT_AXES), ("geographic", _GEO_AXES))}
+        biz, prod, geo = (views[name]["rows"] for name in ("business", "product", "geographic"))
+        region_business = _looks_geographic(biz)
+        segs = prod or ([] if region_business else biz)
+        seg_axis = "product" if prod else ("business" if segs else None)
+        geo_axis = "geographic" if geo else None
+        if not geo and region_business:
+            geo, geo_axis = biz, "business"
+        active = [views[axis] for axis in (seg_axis, geo_axis) if axis]
+        if len({view["currency"] for view in active}) > 1 or len({view.get("periodStart") for view in active}) > 1:
+            for view in views.values():
+                if view["rows"]:
+                    view.update(rows=[], status="unavailable", reason="Cross-view currency or duration conflict")
+            segs, geo, seg_axis, geo_axis, active = [], [], None, None, []
+        product_facts = views["product"].get("verifiedFacts") or []
+        business_facts = views["business"].get("verifiedFacts") or []
+        geographic_facts = views["geographic"].get("verifiedFacts") or []
+        if not geographic_facts and _looks_geographic(business_facts):
+            geographic_facts = business_facts
+        chart_segs = segs if seg_axis and views[seg_axis].get("chartEligible") else []
+        chart_geo = geo if geo_axis and views[geo_axis].get("chartEligible") else []
+        def partial_facts(rows):
+            return [{**row, "pct": None, "chartEligible": False,
+                     "factScope": "Individual reported fact; no additive-chart certification"} for row in rows]
+        result = {"segments": chart_segs, "geographic_segments": chart_geo,
+                  "verifiedFacts": {"segments": partial_facts(product_facts or ([] if _looks_geographic(business_facts) else business_facts)),
+                                    "geographic_segments": partial_facts(geographic_facts)},
+                  "source": "sec_xbrl_dimensions",
+                  "source_meta": {"issuerCik": expected_cik, "formType": getattr(xbrl, "document_type", None) or getattr(filing, "form", None),
+                                  "fiscalPeriod": info.get("fiscal_period"), "fiscalYear": info.get("fiscal_year"),
+                                  "reportDate": end, "accession": accession or None,
+                                  "currency": active[0]["currency"] if active else None,
+                                  "periodStart": active[0].get("periodStart") if active else None,
+                                  "periodEnd": end, "periodBasis": period,
+                                  "segmentsAxis": seg_axis, "geographyAxis": geo_axis,
+                                  "extractorVersion": EXTRACTOR_VERSION,
+                                  "availability": "available" if chart_segs or chart_geo else "partial_facts" if product_facts or business_facts or geographic_facts else "unavailable",
+                                  "viewChecks": {name: {k: v for k, v in view.items() if k not in {"rows", "verifiedFacts"}}
+                                                 for name, view in views.items()}}}
+        # Keep the current public coverage metadata, but compute it from
+        # the exact selected filing context rather than a nearby companyfact.
+        meta = result["source_meta"]
+        totals = {view.get("totalRevenue") for view in active}
+        definitions = {view.get("concept") for view in active}
+        meta["totalRevenue"] = next(iter(totals)) if len(totals) == 1 and len(definitions) == 1 else None
+        for prefix, axis in (("segments", seg_axis), ("geography", geo_axis)):
+            view = views.get(axis, {})
+            total = view.get("totalRevenue")
+            amount = view.get("breakdownSum")
+            verified = view.get("status") == "available" and view.get("reconciles") is True
+            meta[prefix + "TotalRevenue"] = total
+            meta[prefix + "Coverage"] = round(amount / total, 4) if verified and total and amount is not None else None
+            meta[prefix + "SumCheck"] = "ok" if verified and view.get("chartEligible") else "numeric_only" if verified else "unavailable"
+            meta[prefix + "ChartEligible"] = bool(view.get("chartEligible"))
+        if accession:
+            with _lock:
+                if len(_cache) >= 64:
+                    _cache.clear()
+                _cache[key] = copy.deepcopy(result)
+        return result
     except Exception as exc:
-        log.warning("dimensional segments failed for %s: %s", ticker, exc)
-    with _lock:
-        _cache[key] = result
-        if len(_cache) > 64:
-            _cache.clear()
-    return result
+        log.warning("dimensional segments unavailable for %s: %s", ticker, exc)
+        return None
