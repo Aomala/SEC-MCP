@@ -232,6 +232,13 @@ def test_discovery_keeps_amendment_and_ignores_event(monkeypatch):
         ]
     )
     monkeypatch.setattr(client, "get_facts_dataframe", lambda *a, **kw: frame)
+    monkeypatch.setattr(client, "resolve_cik", lambda *_: "0000000123")
+    monkeypatch.setattr(client, "_get_submissions", lambda *_: {
+        "filings": {"recent": {
+            "accessionNumber": ["first", "amend", "event"],
+            "reportDate": ["2026-06-30", "2026-06-30", "2026-06-30"],
+        }}
+    })
     filings = client.get_periodic_filings("TEST", form_type="6-K")
     assert [(f.form_type, f.accession_number) for f in filings] == [
         ("6-K/A", "amend"),

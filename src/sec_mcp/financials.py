@@ -41,7 +41,8 @@ import pandas as pd
 from sec_mcp import disk_cache
 from sec_mcp.config import get_config
 from sec_mcp.facts.interim import fiscal_quarter, has_release_format, release_quarters
-from sec_mcp.facts.periods import PeriodType, annotate_periods, dedupe_facts
+from sec_mcp.facts.periods import PeriodType, annotate_periods
+from sec_mcp.facts.selection import prepare_fact_frame, select_fact
 from sec_mcp.models import FilingMetadata
 from sec_mcp.sec_client import get_sec_client
 from sec_mcp.xbrl_mappings import (
@@ -205,9 +206,11 @@ def _apply_quality_filters(df: pd.DataFrame) -> pd.DataFrame:
     # --- Exclude rows with dimensional / segment data ---
     for col in DIMENSION_COLUMNS:
         if col in filtered.columns:
-            mask = filtered[col].isna() | (filtered[col].astype(str).str.strip() == "")
+            mask = filtered[col].map(lambda value: value is None or
+                                     (isinstance(value, (dict, list, tuple)) and not value) or
+                                     (not isinstance(value, (dict, list, tuple)) and
+                                      (pd.isna(value) or str(value).strip() == "")))
             filtered = filtered[mask]
-            break  # only need one dimension column
 
     # --- Exclude abstract rows ---
     for col in ABSTRACT_COLUMNS:
@@ -232,16 +235,13 @@ def _apply_quality_filters(df: pd.DataFrame) -> pd.DataFrame:
             try:
                 levels = pd.to_numeric(filtered[col], errors="coerce")
                 level_mask = levels.isna() | (levels <= MAX_ACCEPTABLE_LEVEL)
-                if level_mask.any():
-                    filtered = filtered[level_mask]
+                filtered = filtered[level_mask]
             except Exception as exc:
                 log.debug("Level filtering failed on column %s: %s", col, exc)
             break
 
-    # If filtering removed everything, fall back to the original
-    if filtered.empty:
-        return df
-
+    # Rejected dimensional/abstract rows cannot become valid totals merely
+    # because every row was rejected.
     return filtered
 
 
@@ -312,15 +312,16 @@ def _resolve_metric(
             log.warning("graph resolver failed for %s/%s: %s",
                         ticker_or_cik, canonical_key, exc)
 
-    if mode == "on" and graph_result is not None:
-        return graph_result
-
     legacy = _resolve_metric_legacy(
         facts_df, concepts, period_index=period_index, industry=industry,
         prefer_quarterly=prefer_quarterly, duration_pref=duration_pref,
         target_fp=target_fp, target_fy=target_fy, is_revenue=is_revenue,
     )
 
+    if mode == "on" and graph_result is not None and legacy.value is not None:
+        if graph_result.value == legacy.value:
+            return graph_result
+        log.warning("Graph result rejected: it disagrees with context-validated selection")
     if mode == "shadow" and graph_result is not None:
         _log_resolver_diff(ticker_or_cik, accession, canonical_key,
                            legacy, graph_result)
@@ -392,6 +393,57 @@ def _resolve_metric_legacy(
     # Apply quality filters to exclude segment/abstract/nested rows
     clean_df = _apply_quality_filters(facts_df)
 
+    if is_revenue:
+        # Companyfacts omits presentation relationships. Generic revenue and
+        # contract revenue can be a total or a stream; neither priority nor
+        # numeric size establishes scope. A reviewed statement concept may be
+        # supplied by the filing adapter, otherwise conflicting totals close.
+        requested = clean_df.attrs.get("revenue_concept")
+        if not requested:
+            # A financial-services statement total can be outside the SIC
+            # bank range. Prove its scope with a reported total that reconciles
+            # exactly to net interest plus noninterest revenue in one context.
+            bank_total = [select_fact(clean_df, tag, period_index,
+                                      duration_pref=duration_pref, target_fp=target_fp)
+                          for tag in ("RevenuesNetOfInterestExpense", "InterestIncomeExpenseNet", "NoninterestIncome")]
+            if all(f is not None for f in bank_total):
+                total, interest, noninterest = bank_total
+                if (len({f.context for f in bank_total}) == 1
+                        and abs(total.value - interest.value - noninterest.value) <= 1.0):
+                    return ResolvedMetric(total.value, "Revenue Net of Interest Expense (reconciled total)",
+                                          confidence=0.99, method="reconciled_reported_total")
+        broad = {"Revenue", "Revenues", "SalesRevenueNet",
+                 "RevenueFromContractWithCustomerExcludingAssessedTax",
+                 "RevenueFromContractWithCustomerIncludingAssessedTax",
+                 "RevenueFromContractsWithCustomers"}
+        choices = []
+        seen_concepts = set()
+        for entry in concepts:
+            if entry.aggregate or (not requested and entry.xbrl_concept not in broad):
+                continue
+            if requested and entry.xbrl_concept != requested:
+                continue
+            # A taxonomy alias can occur more than once in the ordered
+            # mapping. It is still one concept/fact, not conflicting evidence.
+            if entry.xbrl_concept in seen_concepts:
+                continue
+            seen_concepts.add(entry.xbrl_concept)
+            chosen = select_fact(clean_df, entry.xbrl_concept, period_index,
+                                 duration_pref=duration_pref, target_fp=target_fp)
+            if chosen is not None:
+                choices.append((entry, chosen))
+        if requested:
+            if len(choices) == 1:
+                entry, chosen = choices[0]
+                policy = clean_df.attrs.get("reviewed_filing_policy") or {}
+                return ResolvedMetric(chosen.value, policy.get("revenue_label") or entry.display_name,
+                                      confidence=0.99, method="verified_statement_concept")
+            return ResolvedMetric(None, "Verified revenue concept unavailable in requested context",
+                                  method="unresolved_context")
+        if len({c.value for _, c in choices}) > 1 and industry != IndustryClass.BANK:
+            return ResolvedMetric(None, "Conflicting revenue concepts require statement scope evidence",
+                                  method="ambiguous")
+
     # --- Pass 1: Non-aggregate exact match ---
     for entry in concepts:
         if entry.aggregate:
@@ -444,32 +496,41 @@ def _resolve_metric_legacy(
             if val is not None:
                 return ResolvedMetric(val, src, confidence=0.80, method="custom_ext")
 
-    # --- Pass 4: Aggregate fallback ---
-    total = 0.0
-    matched_any = False
-    components: list[str] = []
+    # Bank revenue is net interest income plus the noninterest-income total.
+    # The mapping also contains nested fee/trading streams and gross interest
+    # variants; summing every tagged entry would double-count those amounts.
+    if is_revenue and industry == IndustryClass.BANK:
+        nii = next((picked for tag in ("InterestIncomeExpenseNet", "NetInterestIncome")
+                    if (picked := select_fact(clean_df, tag, period_index,
+                                              duration_pref=duration_pref,
+                                              target_fp=target_fp)) is not None), None)
+        noninterest = select_fact(clean_df, "NoninterestIncome", period_index,
+                                  duration_pref=duration_pref, target_fp=target_fp)
+        if nii is not None and noninterest is not None and nii.context == noninterest.context:
+            return ResolvedMetric(nii.value + noninterest.value,
+                                  "Computed: Net Interest Income + Noninterest Income",
+                                  confidence=0.90, method="aggregate")
+        return ResolvedMetric(None, "Complete same-context bank revenue components unavailable",
+                              method="unresolved_context")
+
+    # --- Pass 4: Aggregate fallback, with one shared context ---
+    components = []
     for entry in concepts:
         if not entry.aggregate:
             continue
-        # Exact match only, with the same duration targeting as Pass 1 —
-        # summing components from mismatched periods is worse than missing.
-        is_instant = entry.xbrl_concept in _INSTANT_CONCEPTS
-        dp = duration_pref if not is_instant else None
-        tfp = target_fp if not is_instant else None
-        tfy = target_fy if not is_instant else None
-        val = _lookup_fact(clean_df, entry.xbrl_concept, period_index,
-                           match_mode="exact", duration_pref=dp,
-                           target_fp=tfp, target_fy=tfy)
-        if val is not None:
-            total += val
-            matched_any = True
-            components.append(entry.display_name)
-
-    if matched_any:
-        label = " + ".join(components)
-        conf = min(0.85, 0.60 + 0.05 * len(components))
-        return ResolvedMetric(total, label, confidence=conf, method="aggregate")
-
+        picked = select_fact(clean_df, entry.xbrl_concept, period_index,
+                             duration_pref=None if entry.xbrl_concept in _INSTANT_CONCEPTS else duration_pref,
+                             target_fp=target_fp,
+                             instant=entry.xbrl_concept in _INSTANT_CONCEPTS)
+        if picked is not None:
+            components.append((entry, picked))
+    if components:
+        if len({picked.context for _, picked in components}) != 1:
+            return ResolvedMetric(None, "Aggregate components have different contexts", method="ambiguous")
+        return ResolvedMetric(sum(p.value for _, p in components),
+                              " + ".join(e.display_name for e, _ in components),
+                              confidence=min(0.85, 0.60 + 0.05 * len(components)),
+                              method="aggregate")
     return ResolvedMetric(None, None)
 
 
@@ -492,8 +553,8 @@ def _resolve_custom_extension(
     Candidate concepts are collected first, then each is resolved through
     `_lookup_fact` with full duration/period targeting — the legacy version
     returned the first matching ROW, i.e. a value from an arbitrary period.
-    When several custom concepts match, the largest absolute value wins
-    (a total is at least as large as any of its components).
+    Multiple matching concepts remain unresolved without presentation evidence;
+    numerical magnitude cannot prove parentage or consolidated scope.
     """
     concept_col = _find_column(facts_df, ("concept", "Concept", "tag", "Tag"))
     if concept_col is None:
@@ -505,17 +566,18 @@ def _resolve_custom_extension(
         and not any(kw in str(c).lower() for kw in _CUSTOM_EXT_BLOCKLIST)
     ]
 
-    best_val: float | None = None
-    best_src: str | None = None
+    resolved = []
     for name in candidates:
-        val = _lookup_fact(facts_df, name, period_index,
-                           match_mode="exact", duration_pref=duration_pref,
-                           target_fp=target_fp, target_fy=target_fy)
-        if val is not None and (best_val is None or abs(val) > abs(best_val)):
-            best_val = val
-            best_src = f"{label_prefix} ({name})"
-
-    return best_val, best_src
+        picked = select_fact(facts_df, name, period_index,
+                             duration_pref=duration_pref, target_fp=target_fp)
+        if picked is not None:
+            resolved.append((name, picked))
+    if len(resolved) != 1:
+        # A pattern does not prove which custom tag is a consolidated total.
+        # Even equal-valued aliases need presentation evidence to disambiguate.
+        return None, None
+    name, picked = resolved[0]
+    return picked.value, f"{label_prefix} ({name})"
 
 
 def _lookup_fact(
@@ -546,69 +608,14 @@ def _lookup_fact(
     if facts_df is None or facts_df.empty:
         return None
 
-    # Resolve legacy flag into duration_pref
     if duration_pref is None and prefer_quarterly:
         duration_pref = "quarterly"
-
-    concept_col = _find_column(facts_df, ("concept", "Concept", "tag", "Tag"))
-    value_col = _find_column(facts_df, ("value", "Value", "val"))
-    if concept_col is None or value_col is None:
-        return None
-
-    if match_mode == "exact":
-        direct_mask = (facts_df[concept_col] == concept)
-        direct_matches = facts_df.loc[direct_mask]
-
-        if not direct_matches.empty:
-            matches = direct_matches
-        else:
-            mask = (
-                facts_df[concept_col].str.endswith(f":{concept}", na=False)
-                | facts_df[concept_col].str.endswith(f"_{concept}", na=False)
-            )
-            matches = facts_df.loc[mask]
-    else:
-        mask = facts_df[concept_col].str.contains(concept, case=False, na=False)
-        matches = facts_df.loc[mask]
-
-    if matches.empty:
-        return None
-
-    # Collapse duplicate reports of the same (concept, unit, start, end) —
-    # companyfacts repeats a fact once per filing that reported it (original,
-    # comparative, amendment); the latest `filed` value is the current truth.
-    # Without this, period_index walks an arbitrary mix of duplicates.
-    matches = dedupe_facts(matches)
-
-    # Sort by period (newest first) — companyfacts has 'end' column
-    end_col = None
-    for pcol in ("end", "period", "Period", "endDate"):
-        if pcol in matches.columns:
-            end_col = pcol
-            try:
-                matches = matches.sort_values(pcol, ascending=False)
-            except Exception as exc:
-                log.debug("Sort by %s failed: %s", pcol, exc)
-            break
-
-    # Duration-aware filtering for flow metrics. A fact's period comes from
-    # its own start/end dates — NEVER fy/fp, which describe the filing that
-    # reported it (a 10-K stamps its comparative-year facts with the same
-    # fy/fp, so fp filtering collapses years).
-    if duration_pref and end_col and "start" in matches.columns:
-        if duration_pref == "standalone_q":
-            matches = _filter_by_duration(
-                matches, end_col, prefer=duration_pref,
-                target_fp=target_fp, target_fy=target_fy,
-            )
-        else:
-            matches = _filter_by_period_type(matches, end_col, duration_pref)
-
-    if period_index >= len(matches):
-        return None
-
-    raw = matches.iloc[period_index][value_col]
-    return _safe(raw)
+    picked = select_fact(
+        facts_df, concept, period_index, match_mode=match_mode,
+        duration_pref=duration_pref, target_fp=target_fp,
+        instant=concept in _INSTANT_CONCEPTS,
+    )
+    return picked.value if picked is not None else None
 
 
 def _filter_by_period_type(
@@ -669,6 +676,8 @@ def _filter_by_period_type(
 
 def _concept_for_source(concepts: list[ConceptEntry], source: str | None) -> str | None:
     """The XBRL tag behind a resolver `source` label (exact, non-aggregate passes)."""
+    if source == "Revenue Net of Interest Expense (reconciled total)":
+        return "RevenuesNetOfInterestExpense"
     for e in concepts or ():
         if not e.aggregate and e.display_name == source:
             return e.xbrl_concept
@@ -676,27 +685,14 @@ def _concept_for_source(concepts: list[ConceptEntry], source: str | None) -> str
 
 
 def _three_month_fact(facts_df: pd.DataFrame, concept: str, end: pd.Timestamp) -> float | None:
-    """The filer's own ~3-month value of `concept` ending at `end`, or None.
-
-    Ambiguity (two different values for the same 3-month context, e.g. a
-    segment leak the quality filter missed) returns None — never guess.
-    """
-    concept_col = _find_column(facts_df, ("concept", "Concept", "tag", "Tag"))
-    value_col = _find_column(facts_df, ("value", "Value", "val"))
-    if concept_col is None or value_col is None or "start" not in facts_df.columns:
+    """A non-dimensional, same-unit, exact-end standalone fact; conflicts fail closed."""
+    if pd.isna(end):
         return None
-    col = facts_df[concept_col].astype(str)
-    m = facts_df[(col == concept) | col.str.endswith(f":{concept}") | col.str.endswith(f"_{concept}")]
-    if m.empty:
-        return None
-    m = annotate_periods(m)
-    end_dt = pd.to_datetime(m["end"], errors="coerce")
-    m = m[((end_dt - end).abs() <= pd.Timedelta(days=4))
-          & (m["_dur_days"] >= 80) & (m["_dur_days"] <= 100)]
-    if m.empty:
-        return None
-    vals = pd.to_numeric(dedupe_facts(m)[value_col], errors="coerce").dropna().unique()
-    return float(vals[0]) if len(vals) == 1 else None
+    scoped = facts_df.copy()
+    scoped.attrs.update(facts_df.attrs)
+    scoped.attrs["period_end"] = end.date().isoformat()
+    fact = select_fact(scoped, concept, duration_pref="quarter_only")
+    return fact.value if fact is not None else None
 
 
 def _basis_check(facts_df: pd.DataFrame, sourced: dict, metrics: dict,
@@ -766,9 +762,11 @@ def _capture_three_month(
     ends = pd.to_datetime(flows["end"], errors="coerce").dropna()
     if ends.empty:
         return {}
-    end = ends.max()
+    end = pd.to_datetime(clean.attrs.get("period_end") or clean.attrs.get("filing_report_date"), errors="coerce")
+    if pd.isna(end):
+        return {}
     out: dict[str, float] = {}
-    for k in _THREE_MONTH_KEYS:
+    for k in dict.fromkeys((*_THREE_MONTH_KEYS, *_FLOW_DECUM_METRICS)):
         if metrics.get(k) is None:
             continue
         if k == "revenue":
@@ -784,7 +782,7 @@ def _capture_three_month(
             v = _three_month_fact(clean, concept, end)
             if v is not None:
                 out[k] = v
-    if ("gross_profit" not in out and "revenue" in out and "cost_of_revenue" in out
+    if (_allow_revenue_cost_gross_profit(facts_df) and "gross_profit" not in out and "revenue" in out and "cost_of_revenue" in out
             and str(sourced.get("gross_profit") or "").startswith("Computed: Revenue")):
         out["gross_profit"] = out["revenue"] - abs(out["cost_of_revenue"])
     return out
@@ -831,6 +829,22 @@ _INSTANT_CONCEPTS = {
     "CurrentPortionOfNoncurrentBorrowings", "CurrentBorrowings",
     "Cash",
 }
+
+# Classification follows metric semantics, including less-common banking,
+# insurance and IFRS aliases; an unrecognized flow must not pass as an instant
+# merely because its source row omitted a start date.
+for _instant_key in (
+    "total_assets", "current_assets", "total_liabilities", "current_liabilities",
+    "stockholders_equity", "total_equity", "minority_interest",
+    "redeemable_noncontrolling_interest", "long_term_debt", "short_term_debt",
+    "cash_and_equivalents", "accounts_receivable", "inventory", "goodwill",
+    "intangible_assets", "property_plant_equipment", "accounts_payable",
+    "accrued_liabilities", "deferred_revenue", "retained_earnings",
+    "accumulated_other_comprehensive_income", "bank_deposits", "bank_loans",
+    "saas_deferred_revenue",
+):
+    _INSTANT_CONCEPTS.update(entry.xbrl_concept for entry in CONCEPT_MAP.get(_instant_key, []))
+_INSTANT_CONCEPTS.update({"LiabilitiesNoncurrent", "NoncurrentLiabilities"})
 
 
 # SEC fp field → valid duration ranges (days).  Research source: XBRL US / EDGAR EFM.
@@ -1003,22 +1017,18 @@ def _filter_by_duration(
 
 
 def _filter_to_currency(df: pd.DataFrame, currency: str) -> pd.DataFrame:
-    """Keep monetary facts in `currency` only; non-monetary units (shares,
-    pure, ratios) pass through. Currency-per-share units (e.g. 'TWD/shares')
-    are kept when their currency part matches."""
-    if df is None or df.empty or "units" not in df.columns:
+    """Keep only the declared monetary currency; never restore rejected units."""
+    if df is None or df.empty:
         return df
-
-    def _keep(u: str) -> bool:
-        u = str(u).replace("iso4217:", "")
-        cur = u.split("/")[0]
-        if not (len(cur) == 3 and cur.isalpha() and cur.isupper()):
-            return True  # shares, pure, etc.
-        return cur == currency
-
-    mask = df["units"].map(_keep)
-    filtered = df[mask]
-    return filtered if not filtered.empty else df
+    from sec_mcp.facts.selection import normalize_unit, unit_currency
+    unit_col = _find_column(df, ("units", "unit", "Unit"))
+    if unit_col is None:
+        return df
+    units = df[unit_col].map(normalize_unit)
+    monetary = units.map(unit_currency).notna()
+    out = df[~monetary | units.str.split("/").str[0].eq(normalize_unit(currency))].copy()
+    out.attrs["reporting_currency"] = normalize_unit(currency)
+    return out
 
 
 def _find_column(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
@@ -2053,7 +2063,6 @@ def _build_statement_from_facts(
     concept_col = _find_column(facts_df, ("concept", "Concept", "tag", "Tag"))
     value_col = _find_column(facts_df, ("value", "Value", "val"))
     label_col = _find_column(facts_df, ("label", "Label"))
-    end_col = _find_column(facts_df, ("end", "period", "Period"))
 
     if concept_col is None or value_col is None:
         return []
@@ -2062,60 +2071,25 @@ def _build_statement_from_facts(
     clean_df = _apply_quality_filters(facts_df)
 
     for concept_name in statement_concepts:
-        # Exact match first (preferred — avoids partial matches)
-        exact_mask = (clean_df[concept_col] == concept_name)
-        matches = clean_df.loc[exact_mask]
-
-        # Fallback: endswith match for prefixed concepts (us-gaap:ConceptName)
-        if matches.empty:
-            suffix_mask = (
-                clean_df[concept_col].str.endswith(f":{concept_name}", na=False)
-                | clean_df[concept_col].str.endswith(f"_{concept_name}", na=False)
-            )
-            matches = clean_df.loc[suffix_mask]
-
-        if matches.empty:
+        chosen = select_fact(clean_df, concept_name, duration_pref=None if is_instant_statement else duration_pref,
+                             target_fp=target_fp, instant=is_instant_statement)
+        if chosen is None:
             continue
-
-        # Sort by date, take most recent
-        if end_col and end_col in matches.columns:
-            matches = matches.sort_values(end_col, ascending=False)
-
-        # Apply duration filter per-concept (not globally) so that concepts with
-        # only YTD values (e.g. cash flows in 10-Qs) are still included.
-        # Income items get Q3 standalone; CF items get YTD — both correct.
-        if duration_pref and not is_instant_statement and end_col and "start" in matches.columns:
-            filtered = _filter_by_duration(
-                matches.copy(), end_col, prefer=duration_pref,
-                target_fp=target_fp, target_fy=target_fy,
-            )
-            if not filtered.empty:
-                matches = filtered
-
-        row = matches.iloc[0]
-        label_raw = row[label_col] if label_col and label_col in matches.columns else None
-        label = str(label_raw) if label_raw is not None and pd.notna(label_raw) else concept_name
-        val = _safe(row[value_col])
-        end_date = str(row[end_col]) if end_col and end_col in matches.columns else ""
-
-        # Prior period value (second most recent)
-        prior_val = None
-        if len(matches) >= 2:
-            prior_val = _safe(matches.iloc[1][value_col])
-
-        # Deduplicate by label (prevents "Intangible Assets" appearing twice)
+        prior = select_fact(clean_df, concept_name, 1,
+                            duration_pref=None if is_instant_statement else duration_pref,
+                            target_fp=target_fp, instant=is_instant_statement)
+        names = clean_df[concept_col].astype(str)
+        matching = clean_df[names.eq(concept_name) | names.str.endswith(":" + concept_name)
+                            | names.str.endswith("_" + concept_name)]
+        labels = matching[label_col].dropna().astype(str).unique() if label_col else []
+        label = labels[0] if len(labels) == 1 else concept_name
         if label in seen_labels:
             continue
         seen_labels.add(label)
-
-        if val is not None:
-            records.append({
-                "label": label,
-                "concept": concept_name,
-                "value": val,
-                "prior_value": prior_val,
-                "end_date": end_date,
-            })
+        records.append({"label": label, "concept": concept_name,
+                        "value": chosen.value, "prior_value": prior.value if prior else None,
+                        "end_date": chosen.end, "start_date": chosen.start,
+                        "unit": chosen.unit})
 
     return records
 
@@ -2395,61 +2369,166 @@ _FLOW_DECUM_METRICS = (
 )
 
 
+def _allow_revenue_cost_gross_profit(facts_df: pd.DataFrame) -> bool:
+    """Other income in the top line can make revenue minus COGS misleading."""
+    policy = facts_df.attrs.get("reviewed_filing_policy") or {}
+    return policy.get("allow_revenue_cost_gross_profit") is not False
+
+
 def _decumulate_cash_flow(
-    result: dict, ticker_or_cik: str, filing_meta: dict | None, target_fy: int | None
+    result: dict, ticker_or_cik: str, filing_meta: dict | None, target_fy: int | None,
+    *, facts_df: pd.DataFrame | None = None,
 ) -> None:
-    """Turn YTD cash-flow metrics into the standalone 3-month quarter by
-    subtracting the prior 10-Q's YTD (Q2 = H1 - Q1, Q3 = 9M - H1). Income-
-    statement metrics are left alone (already taken at the 3-month tag). Only
-    runs for Q2/Q3-type periods; Q1 YTD already equals the standalone quarter.
+    """Resolve standalone flows from explicit quarter facts or aligned YTDs.
+
+    Every failure path leaves cumulative fields unavailable, never relabeled
+    as a quarter. Balance-sheet instants are preserved. Current quarter facts
+    take precedence over subtraction when the filing reports them directly.
     """
+    cm = result.get("metrics") or {}
+    cumulative = dict(cm)
+    for key in (*_FLOW_DECUM_METRICS, *_PER_SHARE_METRICS, "weighted_shares_basic", "weighted_shares_diluted"):
+        if key in cm:
+            cm[key] = None
+    result["is_ytd"] = False
+    result["quality"] = "standalone_unavailable"
+    methods: dict[str, str] = {}
+    prior = None
+    current_end = pd.to_datetime((filing_meta or {}).get("report_date"), errors="coerce")
     try:
-        cur_acc = (filing_meta or {}).get("accession_number")
-        cm = result.get("metrics") or {}
-        if not cur_acc or not cm:
-            return
-        client = get_sec_client()
-        filings = client.get_periodic_filings_smart(ticker_or_cik, form_type="10-Q", limit=8)
-        accs = [f.accession_number for f in (filings or [])]
-        if cur_acc not in accs:
-            return
-        idx = accs.index(cur_acc)
-        if idx + 1 >= len(accs):
-            return  # no prior 10-Q to subtract
-        prior = extract_financials(
-            ticker_or_cik, accession=accs[idx + 1], standalone_quarter=False
-        )
-        if not prior or not prior.get("metrics"):
-            return
-        # Only subtract when the prior quarter is the SAME fiscal year (so we're
-        # genuinely peeling one quarter off a YTD, not crossing a year boundary).
-        if target_fy is not None and prior.get("fiscal_year") not in (target_fy, None):
-            return
+        filings = get_sec_client().get_periodic_filings_smart(ticker_or_cik, form_type="10-Q", limit=8) or []
+        candidates = []
+        for filing in filings:
+            end = pd.to_datetime(getattr(filing, "report_date", None), errors="coerce")
+            if pd.notna(current_end) and pd.notna(end) and 65 <= (current_end - end).days <= 115:
+                candidates.append((end, filing))
+        if candidates:
+            previous = max(candidates, key=lambda pair: pair[0])[1]
+            prior = extract_financials(ticker_or_cik, accession=previous.accession_number,
+                                      standalone_quarter=False, include_statements=False,
+                                      include_segments=False)
+    except Exception as exc:
+        log.debug("Prior-quarter extraction unavailable: %s", exc)
+    prior_valid = bool(prior and prior.get("metrics")
+                       and (target_fy is None or prior.get("fiscal_year") == target_fy)
+                       and prior.get("reporting_currency") == result.get("reporting_currency"))
+    if prior_valid:
         pm = prior["metrics"]
-        direct = result.get("metrics_3m") or {}
-        for k in _FLOW_DECUM_METRICS:
-            if k in direct:  # the filer's own 3-month figure beats subtraction
-                cm[k] = direct[k]
-                continue
-            cv, pv = cm.get(k), pm.get(k)
+        current_fx = result.get("fx_rate") or 1.0
+        prior_fx = prior.get("fx_rate") or 1.0
+        for key in _FLOW_DECUM_METRICS:
+            cv, pv = cumulative.get(key), pm.get(key)
             if cv is not None and pv is not None:
-                cm[k] = cv - pv
-            elif cv is not None:
-                # Prior YTD never reported this column — a cumulative value
-                # must not survive in a standalone-quarter result.
-                cm[k] = None
-        for k in ("weighted_shares_basic", "weighted_shares_diluted"):
-            if k in direct:
-                cm[k] = direct[k]
-        # Recompute FCF + per-share columns from the decumulated basis
-        # (EPS: the 10-Q's own 3-month figure, else YTD-neighbour diff, else
-        # None — never the cumulative YTD value).
-        result["eps_source"] = _recompute_derived_quarter_metrics(
-            cm, prior_eps={k: pm.get(k) for k in _PER_SHARE_METRICS},
-            direct=direct, industry=result.get("industry_class"))
-        _guard_impossible(cm)
-    except Exception as exc:  # never let decumulation break extraction
-        log.debug("cash-flow decumulation failed for %s: %s", ticker_or_cik, exc)
+                # Reverse each conversion before subtracting native YTDs;
+                # cache timestamps can carry different historical FX rates.
+                cm[key] = (cv / current_fx - pv / prior_fx) * current_fx
+                methods[key] = "Aligned current YTD minus prior YTD in filing currency"
+
+    for key, value in (result.get("metrics_3m") or {}).items():
+        if value is not None:
+            cm[key] = value
+            methods[key] = "Reported standalone quarter fact"
+
+    if facts_df is not None and not facts_df.empty:
+        industry = detect_industry_class(result.get("sic_code"), ticker=ticker_or_cik)
+        multiplier = result.get("fx_rate") or 1.0
+        for key in (*_FLOW_DECUM_METRICS, *_PER_SHARE_METRICS, "weighted_shares_basic", "weighted_shares_diluted"):
+            concepts = get_revenue_concepts(industry) if key == "revenue" else CONCEPT_MAP.get(key)
+            if key == "operating_income":
+                concepts = get_operating_income_concepts(industry)
+            if not concepts:
+                continue
+            direct = _resolve_metric_legacy(facts_df, concepts, industry=industry,
+                                             duration_pref="quarter_only", is_revenue=key == "revenue")
+            if direct.value is not None:
+                quarter_value = direct.value
+                if key == "capital_expenditures" and "Capital Expenditures" in (direct.source or ""):
+                    lease = _lookup_fact(facts_df, "PaymentsToAcquireEquipmentOnLease", duration_pref="quarter_only")
+                    prior_scope = result.get("metrics_sourced", {}).get(key) or ""
+                    if "Equipment on Lease" in prior_scope and lease is None:
+                        # A PP&E-only quarter fact cannot replace a broader
+                        # PP&E-plus-rental-equipment YTD subtraction.
+                        continue
+                    if lease is not None and lease > 0:
+                        quarter_value += lease
+                        direct.source = (direct.source or "") + " + Equipment on Lease"
+                cm[key] = quarter_value if key.startswith("weighted_shares_") else quarter_value * multiplier
+                methods[key] = "Reported standalone quarter fact"
+                result.setdefault("metrics_sourced", {})[key] = direct.source
+                result.setdefault("confidence_scores", {})[key] = direct.confidence
+        gp_source = result.get("metrics_sourced", {}).get("gross_profit") or ""
+        gp_was_derived = gp_source.startswith("Computed: Revenue - Cost of Revenue")
+        if (_allow_revenue_cost_gross_profit(facts_df)
+                and (cm.get("gross_profit") is None or gp_was_derived)
+                and cm.get("revenue") is not None and cm.get("cost_of_revenue") is not None):
+            cm["gross_profit"] = cm["revenue"] - abs(cm["cost_of_revenue"])
+            methods["gross_profit"] = "Standalone revenue minus standalone cost of revenue"
+            result.setdefault("metrics_sourced", {})["gross_profit"] = "Computed: Revenue - Cost of Revenue"
+        # Full statement rows must not retain cumulative periods either.
+        if "income_statement" in result:
+            result["income_statement"] = _build_statement_from_facts(facts_df, _INCOME_CONCEPTS, duration_pref="quarter_only")
+        if "cash_flow_statement" in result:
+            result["cash_flow_statement"] = _build_statement_from_facts(facts_df, _CASHFLOW_CONCEPTS, duration_pref="quarter_only")
+
+    # Derived metrics can only use the now-standalone inputs. Preserve directly
+    # reported quarter EPS when available rather than replacing it with a ratio.
+    direct_eps = {key: cm.get(key) for key in _PER_SHARE_METRICS if methods.get(key) == "Reported standalone quarter fact"}
+    result["eps_source"] = _recompute_derived_quarter_metrics(cm, direct=direct_eps, industry=result.get("industry_class"))
+    cm.update(direct_eps)
+    if _guard_share_count_units(cm):
+        _note(result, "weighted_share_unit_scope", "Quarter weighted-share units require explicit primary table magnitude; values withheld.")
+    # Dependent outputs were computed while metrics still held cumulative
+    # flows. Rebuild from the final quarter rather than exposing stale ratios.
+    ratio_prior = {}
+    if prior_valid:
+        current_fx = result.get("fx_rate") or 1.0
+        prior_fx = prior.get("fx_rate") or 1.0
+        ratio_prior = {
+            key: prior["metrics"][key] / prior_fx * current_fx
+            for key in ("total_assets", "stockholders_equity", "total_equity")
+            if prior["metrics"].get(key) is not None
+        }
+    result["ratios"] = _compute_ratios(
+        cm, prior=ratio_prior, industry=result.get("industry_class"))
+    result["ratio_period_basis"] = {
+        "flow_period": "standalone_quarter", "annualized": False,
+        "prior_balance_end": (prior.get("filing_info") or {}).get("report_date") if prior_valid else None,
+        "balance_basis": "average_prior_quarter_and_current_when_available" if ratio_prior else "current_ending_balances",
+    }
+
+    # Revenue drivers and dimensional business divisions attached earlier
+    # describe YTD. Only exact quarter driver facts may replace that block;
+    # do not retain the old business-segment rows under a quarterly heading.
+    had_bank_drivers = result.pop("bank_revenue_drivers", None) is not None
+    industry = detect_industry_class(result.get("sic_code"), ticker=ticker_or_cik)
+    quarter_drivers = None
+    if industry == IndustryClass.BANK and facts_df is not None and not facts_df.empty:
+        multiplier = result.get("fx_rate") or 1.0
+        if cm.get("revenue") is not None:
+            quarter_drivers = resolve_bank_revenue_drivers(
+                facts_df, total_net_revenue=cm["revenue"] / multiplier,
+                duration_pref="quarter_only", target_fy=target_fy)
+        if quarter_drivers is not None:
+            _scale_bank_drivers(quarter_drivers, multiplier)
+            quarter_drivers["period_type"] = "quarterly"
+            quarter_drivers["period_end"] = (filing_meta or {}).get("report_date")
+            quarter_drivers["basis"] = "Reported standalone-quarter driver facts"
+            result["bank_revenue_drivers"] = quarter_drivers
+    if had_bank_drivers and quarter_drivers is None:
+        result.setdefault("validation", []).append({
+            "rule": "standalone_bank_drivers_unavailable", "severity": "warning",
+            "message": "Quarterly revenue-driver facts unavailable; cumulative driver and business-segment amounts withheld.",
+        })
+    result["quarter_resolution"] = methods
+    if methods:
+        result["quality"] = "standalone_resolved"
+    absent = [key for key in _FLOW_DECUM_METRICS if cumulative.get(key) is not None and cm.get(key) is None]
+    if absent:
+        result.setdefault("validation", []).append({
+            "rule": "standalone_quarter_unavailable", "severity": "warning",
+            "message": "No direct quarter fact or aligned prior YTD for: " + ", ".join(absent) + ". Cumulative values withheld.",
+        })
+        result.setdefault("unresolved_metrics", {}).update({key: {"reason": "No direct quarter fact or aligned prior YTD", "method": "standalone_unavailable"} for key in absent})
 
 
 def resolve_bank_revenue_drivers(
@@ -2916,15 +2995,28 @@ def extract_financials(
     # converted exactly once at the end. Without this filter the resolver
     # could pick the USD-tagged fact and the FX step would convert it again
     # (TSM revenue came out 32x low).
+    facts_df = facts_df.copy()
+    if filing_meta:
+        if filing_meta.get("report_date"):
+            facts_df.attrs["period_end"] = filing_meta["report_date"]
+            facts_df.attrs["filing_report_date"] = filing_meta["report_date"]
+        if filing_meta.get("accession_number"):
+            facts_df.attrs["accession"] = filing_meta["accession_number"]
+        facts_df.attrs["form_type"] = filing_meta.get("form_type") or actual_form
     from sec_mcp.core.fx import detect_currency
-    reporting_currency = detect_currency(facts_df)
-    if reporting_currency != "USD":
-        facts_df = _filter_to_currency(facts_df, reporting_currency)
+    reporting_currency = detect_currency(facts_df, strict=True)
+    if reporting_currency is None:
+        result["error"] = "Reporting currency is ambiguous; monetary facts require declared filing currency."
+        result["validation"].append({"rule": "reporting_currency_ambiguous", "severity": "error", "message": result["error"]})
+        return result
+    facts_df = _filter_to_currency(facts_df, reporting_currency)
+    facts_df = prepare_fact_frame(facts_df)
 
     # ── Extract metrics ───────────────────────────────────────────────
     metrics: dict[str, float | None] = {}
     sourced: dict[str, str | None] = {}
     confidence: dict[str, float] = {}
+    unresolved: dict[str, dict] = {}
 
     # Duration preference: quarterly for 10-Q/6-K, annual for 10-K/20-F.
     # standalone_quarter=True asks for the 3-month standalone quarter (Fineas),
@@ -2985,6 +3077,8 @@ def extract_financials(
     metrics["revenue"] = resolved.value
     sourced["revenue"] = resolved.source
     confidence["revenue"] = resolved.confidence
+    if resolved.value is None:
+        unresolved["revenue"] = {"reason": resolved.source or "No unambiguous fact in the requested filing, currency, period and duration", "method": resolved.method}
 
     # All other metrics from the CONCEPT_MAP
     for metric_name, concepts in CONCEPT_MAP.items():
@@ -3003,10 +3097,18 @@ def extract_financials(
         metrics[metric_name] = resolved.value
         sourced[metric_name] = resolved.source
         confidence[metric_name] = resolved.confidence
+        if resolved.value is None:
+            unresolved[metric_name] = {"reason": resolved.source or "No unambiguous fact in the requested filing, currency, period and duration", "method": resolved.method}
+
+    # If only parent equity was tagged, permanent NCI is a distinct, known
+    # component; never fold redeemable interests into permanent equity.
+    if sourced.get("total_equity") == "Stockholders' Equity" and metrics.get("minority_interest") is not None:
+        metrics["total_equity"] += metrics["minority_interest"]
+        sourced["total_equity"] = "Computed: Parent Equity + Noncontrolling Interest"
 
     # ── Layer 2: Deterministic rollup fallbacks ─────────────────────
     # Gross Profit = Revenue - Cost of Revenue (if GP missing)
-    if metrics.get("gross_profit") is None:
+    if metrics.get("gross_profit") is None and _allow_revenue_cost_gross_profit(facts_df):
         rev_val = metrics.get("revenue")
         cor_val = metrics.get("cost_of_revenue")
         # If cost_of_revenue is missing, try direct COGS lookup
@@ -3091,18 +3193,37 @@ def extract_financials(
             metrics["capital_expenditures"] = abs(metrics["capital_expenditures"]) + owned_re
             sourced["capital_expenditures"] = f"{capex_src} + Owned Real Estate"
 
-    # Total liabilities = Assets − Equity − NCI (when no Liabilities subtotal
-    # is tagged — utilities often jump straight to "capitalization and
-    # liabilities"; serving LiabilitiesAndStockholdersEquity here was the old
-    # failure mode)
+    # A missing liability total can be reconstructed from reported current
+    # and noncurrent liabilities. Assets minus parent equity can include NCI
+    # and mezzanine preferred stock, so it is not a liability fallback.
     if metrics.get("total_liabilities") is None:
-        ta_v = metrics.get("total_assets")
-        eq_v = metrics.get("stockholders_equity")
-        if ta_v is not None and eq_v is not None:
-            nci_v = metrics.get("minority_interest") or 0
-            metrics["total_liabilities"] = ta_v - eq_v - nci_v
-            sourced["total_liabilities"] = "Computed: Assets − Equity − NCI"
-            confidence["total_liabilities"] = 0.80
+        current = _lookup_fact(facts_df, "LiabilitiesCurrent", period_index)
+        if current is None:
+            current = _lookup_fact(facts_df, "CurrentLiabilities", period_index)
+        noncurrent = _lookup_fact(facts_df, "LiabilitiesNoncurrent", period_index)
+        if noncurrent is None:
+            noncurrent = _lookup_fact(facts_df, "NoncurrentLiabilities", period_index)
+        if current is not None and noncurrent is not None:
+            metrics["total_liabilities"] = current + noncurrent
+            sourced["total_liabilities"] = "Computed: Current + Noncurrent Liabilities"
+            confidence["total_liabilities"] = 0.90
+
+    # Debt scope: a reconciled reported total/current/noncurrent tuple
+    # outranks an ambiguous note-component tag such as bare LongTermDebt.
+    debt_scope = _reconciled_debt_components(
+        facts_df, period_index, existing_short_term_debt=metrics.get("short_term_debt")
+    )
+    if debt_scope:
+        metrics["long_term_debt"] = debt_scope["noncurrent"]
+        metrics["short_term_debt"] = debt_scope["current"]
+        total_tag, current_tag, noncurrent_tag = debt_scope["concepts"]
+        sourced["long_term_debt"] = "Reconciled noncurrent debt: " + noncurrent_tag
+        sourced["short_term_debt"] = "Reconciled current debt including maturities: " + current_tag
+        sourced["total_debt"] = "Reported debt total reconciled to current + noncurrent: " + total_tag
+        for key in ("long_term_debt", "short_term_debt", "total_debt"):
+            confidence[key] = 0.99
+            unresolved.pop(key, None)
+        result["debt_scope_evidence"] = debt_scope
 
     # Net debt
     ltd = metrics.get("long_term_debt")
@@ -3136,42 +3257,13 @@ def extract_financials(
     int_exp = metrics.get("interest_expense")
     tax_exp = metrics.get("income_tax_expense")
 
-    # D&A lookup: take the LARGEST broad total tagged for the period. Filers
-    # can tag several "totals" where one is actually partial — CRM tags
-    # DepreciationDepletionAndAmortization (property-only, 1.0B) NEXT TO the
-    # true total DepreciationAndAmortization (3.5B); SO's utility total lives
-    # under DepreciationAmortizationAndAccretionNet (6.0B) while its only
-    # mapped concept was a 32M intangibles line. The genuine total is always a
-    # superset of a partial line, so max() picks it.
-    da_candidates: list[float] = []
-    for tag in ("DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
-                "DepreciationAmortizationAndAccretionNet"):
-        v = _lookup_fact(facts_df, tag, period_index,
-                         match_mode="exact", duration_pref=dur_pref,
-                         target_fp=target_fp, target_fy=target_fy)
-        if v is not None:
-            da_candidates.append(abs(v))
-    da_val = max(da_candidates) if da_candidates else None
-    if da_val is None:
-        # Component fallback: Depreciation + Amortization. Depreciation must be
-        # present — an amortization-of-intangibles line on its own is NOT a
-        # D&A total (SO's 32M) and must not seed the EBITDA add-back.
-        dep = _lookup_fact(facts_df, "Depreciation", period_index,
-                           match_mode="exact", duration_pref=dur_pref,
-                           target_fp=target_fp, target_fy=target_fy)
-        amort = _lookup_fact(facts_df, "AmortizationOfIntangibleAssets",
-                             period_index, match_mode="exact",
-                             duration_pref=dur_pref,
-                             target_fp=target_fp, target_fy=target_fy)
-        if dep is not None:
-            da_val = abs(dep) + abs(amort or 0)
-    # Keep the served D&A metric consistent with the total used for EBITDA —
-    # otherwise a partially-resolved D&A (CRM annual = 1.0B vs quarters ≈
-    # 0.87B each) makes synthesized Q4 D&A go NEGATIVE (FY − ΣQ1-3).
-    _da_metric = metrics.get("depreciation_amortization")
-    if da_val is not None and (_da_metric is None or abs(_da_metric) < da_val):
-        metrics["depreciation_amortization"] = da_val
-        sourced["depreciation_amortization"] = "D&A (largest tagged total)"
+    # Competing D&A tags can be note subsets or include accretion. Numerical
+    # magnitude is not evidence of statement scope; never pick the largest.
+    da_val, da_source = _unambiguous_da_total(
+        facts_df, period_index, duration_pref=dur_pref, target_fp=target_fp)
+    metrics["depreciation_amortization"] = da_val
+    sourced["depreciation_amortization"] = da_source
+    confidence["depreciation_amortization"] = 0.90 if da_val is not None else 0.0
 
     ebitda_val, ebitda_src, ebitda_conf = _build_ebitda(
         oi, ni_val, int_exp, tax_exp, da_val, industry)
@@ -3180,41 +3272,8 @@ def extract_financials(
     if ebitda_src:
         sourced["ebitda"] = ebitda_src
 
-    # ── Post-extraction sanity checks + auto-correction ────────────
-    # If NI > Revenue, we likely picked the wrong revenue tag.
-    # Try broader revenue concepts or sum components.
-    rev = metrics.get("revenue")
-    ni = metrics.get("net_income")
-    if rev is not None and ni is not None and rev > 0 and ni > 0 and ni > rev:
-        log.warning(
-            "NI (%.0f) > Revenue (%.0f) — attempting broader revenue lookup",
-            ni, rev,
-        )
-        _BROAD_REVENUE_TAGS = [
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "Revenues",
-            "Revenue",
-            "SalesRevenueNet",
-            "NetRevenues",
-            "TotalRevenues",
-            "OperatingRevenue",
-            "RealEstateRevenueNet",
-            "InterestAndDividendIncomeOperating",
-        ]
-        best_rev = rev
-        best_src = sourced.get("revenue")
-        for tag in _BROAD_REVENUE_TAGS:
-            v = _lookup_fact(facts_df, tag, period_index,
-                             match_mode="exact", duration_pref=dur_pref,
-                             target_fp=target_fp, target_fy=target_fy)
-            if v is not None and v > best_rev:
-                best_rev = v
-                best_src = f"{tag} (auto-corrected)"
-        if best_rev > rev:
-            log.info("Auto-corrected revenue: %.0f → %.0f (%s)", rev, best_rev, best_src)
-            metrics["revenue"] = best_rev
-            sourced["revenue"] = best_src
-            confidence["revenue"] = 0.80
+    # Validation below diagnoses unusual revenue/net-income relationships.
+    # Numerical size alone never authorizes changing the selected revenue scope.
 
     # ── SG&A from components when no total is tagged ──
     # AMAT reports "Marketing and selling" and "General and administrative"
@@ -3263,8 +3322,7 @@ def extract_financials(
 
     # ── Filer-tagged 3-month values for Q2/Q3 YTD extractions ──
     metrics_3m: dict[str, float] = {}
-    if (is_quarterly and not is_interim
-            and (target_fp or "").upper() in ("Q2", "Q3", "H1", "M9")):
+    if not is_interim:
         try:
             metrics_3m = _capture_three_month(facts_df, metrics, sourced, industry)
         except Exception as exc:  # never let the garnish break the extraction
@@ -3287,6 +3345,17 @@ def extract_financials(
             period_index=period_index, target_fp=target_fp,
             target_fy=target_fy, duration_pref=dur_pref,
         )
+
+    # Explicit table magnitude can be omitted from SEC share-unit facts.
+    # Reject an extreme unit mismatch; no million/billion scale is guessed.
+    share_unit_issues = _guard_share_count_units(metrics)
+    if metrics_3m:
+        share_unit_issues += _guard_share_count_units(metrics_3m)
+    if share_unit_issues:
+        result["share_unit_validation"] = sorted(set(share_unit_issues))
+        for key in share_unit_issues:
+            confidence[key] = 0.0
+            unresolved[key] = {"reason": "Weighted-share units require primary statement magnitude evidence", "method": "unit_scope_unverified"}
 
     # ── Currency conversion to USD (currency detected pre-extraction) ──
     from sec_mcp.core.fx import convert_metrics_to_usd
@@ -3313,10 +3382,22 @@ def extract_financials(
     result["metrics_sourced"] = sourced
     result["confidence_scores"] = confidence
     result["validation"] = _validate(metrics, industry, confidence)
+    if result.get("share_unit_validation"):
+        result["validation"].append({"rule": "weighted_share_unit_scope", "severity": "warning",
+                                     "message": "Weighted-share counts withheld: extreme units mismatch requires explicit primary table magnitude; no scale inferred."})
     if metrics_3m:
         result["metrics_3m"] = metrics_3m
     if basis:
         result["basis_check"] = basis
+    policy = facts_df.attrs.get("reviewed_filing_policy")
+    if policy:
+        result["validation"].append({
+            "rule": "reviewed_filing_metadata", "severity": "info",
+            "message": "Applied accession-scoped, source-reviewed filing currency/concept metadata; no numeric values overridden.",
+            "source_url": policy.get("evidence_url"),
+            "source_section": policy.get("evidence_section"),
+            "policy_version": policy.get("policy_version"),
+        })
 
     # ── Prior-period metrics for YoY comparison ─────────────────────
     # For annual (10-K): compare to prior fiscal year (period_index+1)
@@ -3394,7 +3475,17 @@ def extract_financials(
     # can use average balances; nothing between here and the metrics block
     # reads result["ratios"].
     result["ratios"] = _compute_ratios(
-        metrics, prior=prior_metrics, industry=result.get("industry_class"))
+        metrics, prior=None if is_quarterly else prior_metrics,
+        industry=result.get("industry_class"))
+    if is_quarterly:
+        # The historical prior_metrics block is a year-ago comparison, not
+        # the opening balance for this quarter. Use ending balances unless
+        # standalone resolution supplies a verified preceding quarter below.
+        result["ratio_period_basis"] = {
+            "flow_period": "year_to_date" if result.get("is_ytd") else "standalone_quarter",
+            "annualized": False, "prior_balance_end": None,
+            "balance_basis": "current_ending_balances",
+        }
 
     # ── Segments ──────────────────────────────────────────────────────
     if include_segments:
@@ -3441,7 +3532,10 @@ def extract_financials(
     # ── Standalone-quarter cash-flow decumulation (YTD-only metrics) ──
     if (standalone_quarter and is_quarterly and not is_interim and result.get("metrics")
             and (target_fp or "").upper() in ("Q2", "Q3", "H1", "M9")):
-        _decumulate_cash_flow(result, ticker_or_cik, filing_meta, target_fy)
+        _decumulate_cash_flow(result, ticker_or_cik, filing_meta, target_fy, facts_df=facts_df)
+
+    result.setdefault("unresolved_metrics", {}).update({key: value for key, value in unresolved.items()
+                                                        if result.get("metrics", {}).get(key) is None})
 
     # ── Write to disk cache ──────────────────────────────────────────
     if filing_meta and filing_meta.get("accession_number"):
@@ -3529,77 +3623,88 @@ def _try_repair_balance_sheet(
     eq: float,
     confidence: dict[str, float],
 ) -> dict | None:
-    """Try to fix A != L + E by finding alternative XBRL concepts.
+    """Compatibility hook: arithmetic alone cannot justify changing a fact.
 
-    Common reasons it doesn't balance:
-    1. Equity = StockholdersEquity but should be StockholdersEquityIncludingNCI
-    2. Total liabilities = Liabilities but the tag actually includes equity (LiabilitiesAndStockholdersEquity)
-    3. Minority interest / NCI not included in equity
-    4. Total assets uses a sub-total (current only) instead of full
-
-    Returns dict of corrected metric values, or None if no fix found.
+    Reported totals and parent equity are immutable. Without source-context
+    evidence a mismatch is diagnostic, not permission to manufacture balance.
     """
-    repairs = {}
-
-    # A directly-tagged total is the filer's own number. When A ≠ L + E it is
-    # almost always a line we don't model — temporary/mezzanine equity,
-    # redeemable or untagged NCI — not a wrong tag. Overwriting a tagged
-    # StockholdersEquity with A − L served BX ~2.5×, SPGI +10-16%, MSTR
-    # +11-25% and CRWV +61% (Nov 2026 audit). Only weakly-sourced values
-    # (rollups, fuzzy matches) may be "repaired".
-    def _weak(key: str) -> bool:
-        return (confidence or {}).get(key, 0.0) < 0.90
-
-    # Strategy 1: If L+E > A, equity might include NCI that should be separate
-    # Try: Equity = Assets - Liabilities (derive equity from the equation)
-    if tl is not None and ta is not None and _weak("stockholders_equity"):
-        derived_eq = ta - tl
-        if derived_eq > 0 and abs(derived_eq - eq) / max(abs(eq), 1) > 0.05:
-            # The derived equity is different — check if it's more reasonable
-            # If derived equity is between 10% and 200% of total assets, it's plausible
-            eq_ratio = derived_eq / ta if ta > 0 else 0
-            if 0.01 < eq_ratio < 0.9:
-                repairs["stockholders_equity"] = derived_eq
-                log.info("Balance sheet repair: derived equity %s from A-L (was %s)",
-                         _fmt(derived_eq), _fmt(eq))
-                return repairs
-
-    # Strategy 2: If total_liabilities was actually LiabilitiesAndStockholdersEquity
-    # (i.e., L = L+E), then real liabilities = total - equity
-    if tl is not None and ta is not None and eq is not None:
-        if abs(tl - ta) / max(abs(ta), 1) < 0.02:  # L ≈ A: a mis-tag, not a gap
-            # "Liabilities" value is suspiciously close to "Assets" — it's probably L+E
-            real_liab = ta - eq
-            if real_liab > 0:
-                repairs["total_liabilities"] = real_liab
-                log.info("Balance sheet repair: liabilities was L+E, corrected to %s",
-                         _fmt(real_liab))
-                return repairs
-
-    # Strategy 3: Minority interest missing from equity
-    # Some companies tag equity as parent-only but assets/liabilities are consolidated
-    nci = m.get("minority_interest") or m.get("noncontrolling_interest") or m.get("redeemable_noncontrolling_interest")
-    if nci is not None and nci > 0 and _weak("stockholders_equity"):
-        eq_with_nci = eq + nci
-        new_diff = abs(ta - (tl + eq_with_nci)) / max(abs(ta), 1)
-        if new_diff < 0.05:
-            repairs["stockholders_equity"] = eq_with_nci
-            log.info("Balance sheet repair: added NCI %s to equity", _fmt(nci))
-            return repairs
-
-    # Strategy 4: Try computing total_liabilities = total_assets - equity
-    if ta is not None and eq is not None and _weak("total_liabilities"):
-        derived_tl = ta - eq
-        old_diff = abs(ta - (tl + eq)) / max(abs(ta), 1)
-        new_diff = abs(ta - (derived_tl + eq)) / max(abs(ta), 1)
-        if new_diff < old_diff and derived_tl > 0:
-            repairs["total_liabilities"] = derived_tl
-            log.info("Balance sheet repair: derived liabilities %s from A-E (was %s)",
-                     _fmt(derived_tl), _fmt(tl))
-            return repairs
-
     return None
 
+
+
+def _unambiguous_da_total(facts_df, period_index=0, *, duration_pref=None, target_fp=None):
+    """Accept an unambiguous broad D&A fact, never size-ranked or partial totals.
+
+    Statement-role/caption evidence is required to resolve competing concepts.
+    Accretion, depreciation alone, and amortization alone are different scopes.
+    """
+    picks = []
+    for concept in ("DepreciationDepletionAndAmortization", "DepreciationAndAmortization"):
+        picked = select_fact(facts_df, concept, period_index,
+                             duration_pref=duration_pref, target_fp=target_fp)
+        if picked is not None:
+            picks.append((concept, picked))
+    accretion = select_fact(facts_df, "DepreciationAmortizationAndAccretionNet",
+                            period_index, duration_pref=duration_pref, target_fp=target_fp)
+    if accretion is not None:
+        return None, "Unresolved D&A scope: reported amount includes accretion"
+    if not picks or len({(p.context, p.value) for _, p in picks}) != 1:
+        return None, "Unresolved D&A scope: absent or competing totals need primary-statement evidence"
+    return picks[0][1].value, "D&A (unambiguous same-context total)"
+
+
+def _reconciled_debt_components(
+    facts_df: pd.DataFrame, period_index: int = 0, *,
+    existing_short_term_debt: float | None = None,
+) -> dict | None:
+    """Prefer a proven debt total to an ambiguously tagged note component.
+
+    A bare LongTermDebt fact can label only an "Other" debt-note row. A
+    reported total reconciled to explicit current and noncurrent facts in
+    exactly the same context supplies stronger scope evidence. No absent
+    component is assumed to be zero; principal/carrying-value or lease-scope
+    differences that fail reconciliation do not authorize an override.
+    """
+    clean = _apply_quality_filters(facts_df)
+    groups = (
+        ("DebtAndCapitalLeaseObligations", "LongTermDebtAndCapitalLeaseObligationsCurrent", "LongTermDebtAndCapitalLeaseObligations"),
+        ("DebtAndCapitalLeaseObligations", "LongTermDebtAndCapitalLeaseObligationsCurrent", "LongTermDebtAndCapitalLeaseObligationsNoncurrent"),
+        ("DebtAndCapitalLeaseObligations", "DebtCurrent", "LongTermDebtNoncurrent"),
+        ("Borrowings", "CurrentBorrowings", "NoncurrentBorrowings"),
+        ("Borrowings", "CurrentPortionOfNoncurrentBorrowings", "NoncurrentPortionOfNoncurrentBorrowings"),
+    )
+    proven = []
+    for total_tag, current_tag, noncurrent_tag in groups:
+        chosen = [select_fact(clean, tag, period_index, instant=True)
+                  for tag in (total_tag, current_tag, noncurrent_tag)]
+        if any(f is None for f in chosen):
+            continue
+        total, current, noncurrent = chosen
+        if any(f.value < 0 for f in chosen) or len({f.context for f in chosen}) != 1:
+            continue
+        if abs(total.value - current.value - noncurrent.value) > 1.0:
+            continue
+        proven.append({"total": total.value, "current": current.value,
+                       "noncurrent": noncurrent.value, "context": total.context,
+                       "concepts": (total_tag, current_tag, noncurrent_tag)})
+    # Different plausible scopes must not be settled by numeric size or order.
+    if not proven or len({(p["total"], p["current"], p["noncurrent"], p["context"])
+                          for p in proven}) != 1:
+        return None
+    proof = proven[0]
+    # A reconciled long-term debt table need not include a separate short-term
+    # borrowing line. Do not replace it with a smaller purported overall total
+    # unless any existing short-term measure is absent/zero or exactly the
+    # current component already proven above. No overlap is inferred by size.
+    separate_short_term = [existing_short_term_debt]
+    for tag in ("ShortTermBorrowings", "ShortTermDebtCurrent", "CurrentBorrowings", "NotesPayableCurrent"):
+        fact = select_fact(clean, tag, period_index, instant=True)
+        if fact is not None and fact.context == proof["context"]:
+            separate_short_term.append(fact.value)
+    if any(v is not None and (v < 0 or (v != 0 and abs(v - proof["current"]) > 1.0))
+           for v in separate_short_term):
+        return None
+    return proof
 
 def _validate(
     m: dict[str, float | None],
@@ -3614,71 +3719,42 @@ def _validate(
     tl = m.get("total_liabilities")
     eq = m.get("stockholders_equity")
 
-    # Rule 1: Revenue must exceed net income for profitable companies
+    # Rule 1: High net income is diagnostic, not an accounting identity.
+    # Nonoperating gains can legitimately exceed operating revenue.
     if rev is not None and ni is not None and rev > 0 and ni > 0:
         if ni > rev:
             warnings.append({
                 "rule": "revenue_gt_net_income",
-                "severity": "error",
+                "severity": "warning",
                 "message": (
                     f"Net income ({_fmt(ni)}) exceeds revenue ({_fmt(rev)}). "
-                    f"Revenue concept may be wrong — check for segment vs total."
+                    "Nonoperating gains can explain this; review the income statement "
+                    "and confirm revenue scope and period before treating it as an error."
                 ),
             })
 
-    # Rule 2: Accounting equation: A = L + E_parent + NCI (within 5%)
-    # stockholders_equity is deliberately PARENT-ONLY; consolidated balance
-    # sheets only tie once noncontrolling interests are added back. Without
-    # the NCI term the "repair" below overwrites a correct parent equity with
-    # Assets − Liabilities (parent + NCI + temp equity) — for NEE FY2024
-    # that inflated equity from $50.1B to $60.9B.
-    if ta is not None and tl is not None and eq is not None:
-        nci = m.get("minority_interest") or 0
-        expected = tl + eq + nci
-        diff_pct = abs(ta - expected) / ta if ta != 0 else 0
+    # Rule 2 is read-only. Consolidated equity differs from parent equity,
+    # and redeemable interests can sit outside both liabilities and equity.
+    if ta is not None and tl is not None and (eq is not None or m.get("total_equity") is not None):
+        total_equity = m.get("total_equity")
+        if total_equity is None:
+            nci = m.get("minority_interest")
+            if nci is None:
+                nci = m.get("noncontrolling_interest")
+            total_equity = eq + (nci if nci is not None else 0)
+        mezzanine = next((m[k] for k in ("temporary_equity", "mezzanine_equity",
+                                        "redeemable_noncontrolling_interest")
+                          if m.get(k) is not None), 0)
+        expected = tl + total_equity + mezzanine
+        diff_pct = abs(ta - expected) / max(abs(ta), 1)
         if diff_pct > 0.05:
-            # ── Auto-repair: try alternative concept resolutions ──
-            repaired = _try_repair_balance_sheet(m, ta, tl, eq, confidence)
-            if repaired:
-                # Update metrics with repaired values
-                for k, v in repaired.items():
-                    m[k] = v
-                ta = m.get("total_assets")
-                tl = m.get("total_liabilities")
-                eq = m.get("stockholders_equity")
-                new_expected = (tl or 0) + (eq or 0) + (m.get("minority_interest") or 0)
-                new_diff = abs((ta or 0) - new_expected) / (ta or 1)
-                if new_diff <= 0.05:
-                    warnings.append({
-                        "rule": "accounting_equation_repaired",
-                        "severity": "info",
-                        "message": (
-                            f"Accounting equation repaired. "
-                            f"Assets ({_fmt(ta)}) ≈ Liabilities ({_fmt(tl)}) + "
-                            f"Equity ({_fmt(eq)}) = {_fmt(new_expected)}. "
-                            f"Diff: {new_diff:.1%}"
-                        ),
-                    })
-                else:
-                    warnings.append({
-                        "rule": "accounting_equation",
-                        "severity": "warning",
-                        "message": (
-                            f"Assets ({_fmt(ta)}) != Liabilities ({_fmt(tl)}) + "
-                            f"Equity ({_fmt(eq)}) = {_fmt(new_expected)}. "
-                            f"Difference: {new_diff:.1%} (auto-repair attempted)"
-                        ),
-                    })
-            else:
-                warnings.append({
-                    "rule": "accounting_equation",
-                    "severity": "warning",
-                    "message": (
-                        f"Assets ({_fmt(ta)}) != Liabilities ({_fmt(tl)}) + "
-                        f"Equity ({_fmt(eq)}) = {_fmt(expected)}. "
-                        f"Difference: {diff_pct:.1%}"
-                    ),
-                })
+            warnings.append({
+                "rule": "accounting_equation", "severity": "warning",
+                "message": (f"Assets ({_fmt(ta)}) do not reconcile to reported liabilities "
+                            f"plus consolidated equity and identified mezzanine interests "
+                            f"({_fmt(expected)}), difference {diff_pct:.1%}. "
+                            "Reported values preserved; check scope and missing mezzanine/NCI."),
+            })
 
     # Rule 3: Revenue missing
     if rev is None:
@@ -3701,11 +3777,12 @@ def _validate(
         if rev > 0 and ni > 0 and rev < ni * 0.8:
             warnings.append({
                 "rule": "bank_revenue_segment",
-                "severity": "error",
+                "severity": "warning",
                 "message": (
                     f"Revenue ({_fmt(rev)}) is below net income ({_fmt(ni)}). "
-                    f"Likely only a segment was captured. "
-                    f"Bank revenue should include NII + non-interest income + trading."
+                    "Review nonoperating gains and the reported net-interest plus "
+                    "noninterest revenue scope; trading income may already be included "
+                    "in noninterest income. This ratio alone does not establish an error."
                 ),
             })
 
@@ -3999,6 +4076,7 @@ def sec_to_fmp_statements(result: dict) -> dict:
                 # newest share basis (1 = none).
                 "epsSource": result.get("eps_source") or "reported",
                 "splitFactor": result.get("split_factor") or 1,
+                "shareBasis": result.get("share_basis") or "reported_in_source_filing",
             }}
 
     def neg(v):
@@ -4022,14 +4100,10 @@ def sec_to_fmp_statements(result: dict) -> dict:
         "incomeTaxExpense": m.get("income_tax_expense"),
         "netIncome": m.get("net_income"), "bottomLineNetIncome": m.get("net_income"),
         "eps": m.get("eps_basic"), "epsDiluted": m.get("eps_diluted"),
-        # Weighted averages are the EPS denominators. Period-end shares only
-        # stand in when the filer tags no weighted count; diluted falls back
-        # to basic only when no diluted count exists (net-loss filers often
-        # tag one BasicAndDiluted figure, where equal IS correct).
-        "weightedAverageShsOut": m.get("weighted_shares_basic") or m.get("shares_outstanding"),
-        "weightedAverageShsOutDil": (m.get("weighted_shares_diluted")
-                                     or m.get("weighted_shares_basic")
-                                     or m.get("shares_outstanding")),
+        # Missing weighted averages remain missing; ending and basic shares
+        # cannot substitute for a different averaging/dilution definition.
+        "weightedAverageShsOut": m.get("weighted_shares_basic"),
+        "weightedAverageShsOutDil": m.get("weighted_shares_diluted"),
         # Additive: period-end common shares (balance-sheet/cover count).
         "sharesOutstanding": m.get("shares_outstanding")}
 
@@ -4051,7 +4125,7 @@ def sec_to_fmp_statements(result: dict) -> dict:
         "totalDebt": m.get("total_debt"), "netDebt": m.get("net_debt"),
         "retainedEarnings": m.get("retained_earnings"),
         "totalStockholdersEquity": m.get("stockholders_equity"),
-        "totalEquity": m.get("total_equity") or m.get("stockholders_equity")}
+        "totalEquity": m.get("total_equity")}
 
     cashflow = {**base,
         "netIncome": m.get("net_income"),
@@ -4165,36 +4239,59 @@ def _scale_per_share(result: dict, factor: float) -> None:
 
 
 def _split_adjust(results: list[dict]) -> list[dict]:
-    """Restate older rows' per-share figures onto the newest share basis.
+    """Preserve the share basis actually reported in each source filing.
 
-    Filings report per-share history as originally reported, so a series that
-    spans a split jumps by the split ratio (NVDA FY24 EPS 11.93 → FY25 2.94;
-    ORLY 15:1, NFLX 10:1, CTAS 4:1 …), and any Q4 = FY − ΣQ1-3 that straddles
-    one is garbage (CTAS Q4 FY24 4.09 vs ~1.00). A split shows up as adjacent
-    share counts differing by a clean ratio (2, 3, 4, 10, 15 …, ±6%); ordinary
-    issuance and buybacks never do. Detected from the rows themselves, so no
-    external corporate-actions feed is needed.
+    A clean ratio between share counts can also come from issuance, a merger,
+    or different weighted-average periods. It is a diagnostic, never proof of
+    a split. No caller currently supplies dated corporate-action and prior
+    presentation-basis evidence, so this path cannot rescale any quantities.
     """
+    for result in results:
+        result["share_basis"] = (
+            "reported_in_source_filing" if result.get("split_factor", 1) == 1
+            else "prior_adjustment_not_independently_verified")
     dated = sorted((r for r in results if pd.notna(_report_date(r)) and _share_basis(r)),
                    key=_report_date, reverse=True)
-    raw = [_share_basis(r) for r in dated]  # unadjusted — read before any scaling
-    factor = 1.0
-    for i in range(1, len(dated)):
-        k = _split_ratio(raw[i - 1], raw[i])
-        if k:
-            factor *= k
-        if factor != 1.0:
-            _scale_per_share(dated[i], factor)
+    for newer, older in zip(dated, dated[1:], strict=False):
+        if _split_ratio(_share_basis(newer), _share_basis(older)):
+            _note(older, "share_basis_change_unverified",
+                  "Share-count discontinuity requires dated corporate-action and "
+                  "source-basis evidence. Reported EPS and share quantities are unchanged.")
     return results
 
 
 def _align_to(result: dict, reference: dict | None) -> None:
-    """Put a stand-alone row (the 10-K used for Q4) on the reference row's basis."""
-    if reference is None:
-        return
-    k = _split_ratio(_share_basis(reference), _share_basis(result))
-    if k:
-        _scale_per_share(result, k)
+    """Do not infer a split to align an annual filing with a quarterly filing."""
+    result["share_basis"] = (
+        "reported_in_source_filing" if result.get("split_factor", 1) == 1
+        else "prior_adjustment_not_independently_verified")
+    if reference is not None and _split_ratio(_share_basis(reference), _share_basis(result)):
+        _note(result, "share_basis_alignment_unverified",
+              "Annual and quarterly share counts differ substantially. No split "
+              "adjustment was applied without explicit corporate-action and source-basis proof.")
+
+
+def _guard_share_count_units(metrics: dict) -> list[str]:
+    """Withhold a share-count unit anomaly; never infer a scale multiplier.
+
+    EPS can use a different numerator from headline NI, so this is deliberately
+    a very wide order-of-magnitude guard, not an equality assertion. An extreme
+    discrepancy requires explicit primary table-unit evidence before publication.
+    """
+    ni = metrics.get("net_income")
+    if ni is None or ni == 0:
+        return []
+    withheld = []
+    for shares_key, eps_key in (("weighted_shares_basic", "eps_basic"),
+                                 ("weighted_shares_diluted", "eps_diluted")):
+        shares, eps = metrics.get(shares_key), metrics.get(eps_key)
+        if shares is None or eps is None or shares <= 0 or eps == 0:
+            continue
+        implied = abs(ni / eps)
+        if implied and (implied / shares > 1000 or shares / implied > 1000):
+            metrics[shares_key] = None
+            withheld.append(shares_key)
+    return withheld
 
 
 def _recompute_derived_quarter_metrics(cm: dict, prior_eps: dict | None = None,
@@ -4205,8 +4302,7 @@ def _recompute_derived_quarter_metrics(cm: dict, prior_eps: dict | None = None,
     EPS priority (a decumulated/synthesized row must NEVER keep the
     cumulative YTD/FY per-share value it was extracted with):
       1. the filing's own 3-month EPS (`direct`, 10-Q Q2/Q3)       → "reported"
-      2. cumulative EPS minus the YTD-neighbour / ΣQ1-3 EPS          → "derived"
-      3. None — better an honest gap than a YTD/FY value
+      2. None — EPS is nonadditive; FY/YTD subtraction is not a valid EPS definition
     Net income ÷ period-end shares is NOT a fallback: it ignores weighting,
     dilution and preferred dividends (GS/BAC quarterly EPS were 7-13% high).
     Returns the EPS provenance.
@@ -4215,21 +4311,9 @@ def _recompute_derived_quarter_metrics(cm: dict, prior_eps: dict | None = None,
     if ocf is not None and capex is not None:
         cm["free_cash_flow"] = ocf - abs(capex)
     ni = cm.get("net_income")
-    source = "reported"
+    source = "reported" if direct and any(direct.get(k) is not None for k in _PER_SHARE_METRICS) else "unavailable"
     for k in _PER_SHARE_METRICS:
-        if direct and direct.get(k) is not None:
-            cm[k] = direct[k]
-            continue
-        cur, prior = cm.get(k), (prior_eps or {}).get(k)
-        if cur is not None and prior is not None:
-            v = round(cur - prior, 2)
-            # Sign cross-check against the row's own NI — a residual split or
-            # basis mismatch shows up as an EPS of the wrong sign.
-            cm[k] = None if (ni is not None and ni != 0 and v != 0 and (v < 0) != (ni < 0)) else v
-            if cm[k] is not None:
-                source = "derived"
-        else:
-            cm[k] = None
+        cm[k] = direct.get(k) if direct else None
     # EBITDA: rebuild from the row's OWN (decumulated/synthesized) components —
     # never by subtracting cumulative EBITDAs of possibly different bases
     # (JPM Q2'24: 1.1B vs ~25B). Same definition as extraction time.
@@ -4360,22 +4444,43 @@ def _decumulate_quarters_inmemory(results: list[dict]) -> list[dict]:
             # A YTD value whose neighbour never reported the column cannot be
             # decumulated and must NOT survive on a standalone row; neither can
             # one whose neighbour sits on a different (recast) basis.
-            cm[k] = cv - pv if (cv is not None and pv is not None and not broken) else None
+            cm[k] = ((cv / (r.get("fx_rate") or 1.0) - pv / (nb.get("fx_rate") or 1.0)) * (r.get("fx_rate") or 1.0)
+                     if (cv is not None and pv is not None and not broken and r.get("reporting_currency") == nb.get("reporting_currency")) else None)
         for k in ("weighted_shares_basic", "weighted_shares_diluted"):
-            if k in direct:
-                cm[k] = direct[k]
+            cm[k] = direct.get(k)
+        gp_source = (r.get("metrics_sourced") or {}).get("gross_profit") or ""
+        if gp_source.startswith("Computed: Revenue - Cost of Revenue"):
+            cm["gross_profit"] = (cm["revenue"] - abs(cm["cost_of_revenue"]) if cm.get("revenue") is not None and cm.get("cost_of_revenue") is not None else None)
         r["eps_source"] = _recompute_derived_quarter_metrics(
             cm, prior_eps=None if broken else {k: pm.get(k) for k in _PER_SHARE_METRICS},
             direct=direct, industry=r.get("industry_class"))
         if broken:
             _note(r, "basis_break", "Prior quarter was reported on a different basis "
                   "(restated comparatives); differenced lines are left empty.")
+        if _guard_share_count_units(cm):
+            _note(r, "weighted_share_unit_scope", "Quarter weighted-share units require explicit primary table magnitude; values withheld.")
         nulled = _guard_impossible(cm)
         if nulled:
             _note(r, "impossible_quarter_value", f"Negative {', '.join(nulled)} nulled.")
         r["is_ytd"] = False
         r["quarter_label"] = f"Q{min(rk, 4)} (Standalone)"
         r["quality"] = "standalone_decumulated"
+        prior_info = {"end": (nb.get("filing_info") or {}).get("report_date"),
+                      "fx": nb.get("fx_rate") or 1.0}
+        ratio_prior = {key: pm[key] / prior_info.get("fx", 1.0) * (r.get("fx_rate") or 1.0)
+                       for key in ("total_assets", "stockholders_equity", "total_equity")
+                       if pm.get(key) is not None}
+        r["ratios"] = _compute_ratios(cm, prior=ratio_prior, industry=r.get("industry_class"))
+        r["ratio_period_basis"] = {
+            "flow_period": "standalone_quarter", "annualized": False,
+            "prior_balance_end": prior_info.get("end"),
+            "balance_basis": "average_prior_quarter_and_current_when_available" if ratio_prior else "current_ending_balances",
+        }
+        if r.pop("bank_revenue_drivers", None) is not None:
+            r.setdefault("validation", []).append({
+                "rule": "standalone_bank_drivers_unavailable", "severity": "warning",
+                "message": "Historical quarter metrics were decumulated; cumulative driver breakdown withheld because exact quarter driver facts were not supplied.",
+            })
     return results
 
 
@@ -4453,14 +4558,20 @@ def _synthesize_q4(ticker: str, results: list[dict]) -> list[dict]:
         # two filings the basis check above vouches for.
         nine = q3.get("_ytd_metrics") if q3.get("_was_ytd") else None
         q4m = dict(am)  # instants (balance sheet) carry over from the 10-K
+        direct_q4 = annual.get("metrics_3m") or {}
         for k in _FLOW_DECUM_METRICS:
+            if direct_q4.get(k) is not None:
+                q4m[k] = direct_q4[k]
+                continue
             fyv = am.get(k)
             if nine is not None:
                 ytd = nine.get(k)
-                q4m[k] = fyv - ytd if (fyv is not None and ytd is not None and not broken) else None
+                q4m[k] = ((fyv / (annual.get("fx_rate") or 1.0) - ytd / (q3.get("fx_rate") or 1.0)) * (annual.get("fx_rate") or 1.0)
+                          if (fyv is not None and ytd is not None and not broken and annual.get("reporting_currency") == q3.get("reporting_currency")) else None)
                 continue
             qs = [(q.get("metrics") or {}).get(k) for q in quarters]
-            q4m[k] = fyv - sum(qs) if (fyv is not None and None not in qs and not broken) else None
+            q4m[k] = ((fyv / (annual.get("fx_rate") or 1.0) - sum(v / (q.get("fx_rate") or 1.0) for v,q in zip(qs, quarters, strict=True))) * (annual.get("fx_rate") or 1.0)
+                      if (fyv is not None and None not in qs and not broken and all(q.get("reporting_currency") == annual.get("reporting_currency") for q in quarters)) else None)
         eps_sum = {}
         for k in _PER_SHARE_METRICS:
             if nine is not None:
@@ -4468,13 +4579,20 @@ def _synthesize_q4(ticker: str, results: list[dict]) -> list[dict]:
                 continue
             eps_qs = [(q.get("metrics") or {}).get(k) for q in quarters]
             eps_sum[k] = sum(eps_qs) if (None not in eps_qs and not broken) else None
-        _recompute_derived_quarter_metrics(
-            q4m, prior_eps=eps_sum, industry=annual.get("industry_class"))
+        for key in ("weighted_shares_basic", "weighted_shares_diluted"):
+            q4m[key] = direct_q4.get(key)
+        q4_eps_source = _recompute_derived_quarter_metrics(
+            q4m, direct=direct_q4, industry=annual.get("industry_class"))
+        _guard_share_count_units(q4m)
         nulled = _guard_impossible(q4m)
         if not broken and (q4m.get("revenue") is None or q4m["revenue"] <= 0):
             # No revenue, or the matched 10-K doesn't cover these quarters.
             continue
 
+        q3_metrics = q3.get("metrics") or {}
+        ratio_prior = {key: q3_metrics[key] / (q3.get("fx_rate") or 1.0) * (annual.get("fx_rate") or 1.0)
+                       for key in ("total_assets", "stockholders_equity", "total_equity")
+                       if q3_metrics.get(key) is not None}
         q4 = {**annual,
               "fiscal_year": q3.get("fiscal_year"),  # group's label (10-K DEI fy can disagree — CRM)
               "metrics": q4m,
@@ -4482,8 +4600,13 @@ def _synthesize_q4(ticker: str, results: list[dict]) -> list[dict]:
               "quarter_label": "Q4 (Synthesized)",
               "is_ytd": False,
               "quality": "q4_synthesized",
-              "eps_source": "derived",
-              "ratios": _compute_ratios(q4m)}
+              "eps_source": q4_eps_source,
+              "ratios": _compute_ratios(q4m, prior=ratio_prior, industry=annual.get("industry_class")),
+              "ratio_period_basis": {"flow_period": "standalone_quarter", "annualized": False,
+                                     "prior_balance_end": (q3.get("filing_info") or {}).get("report_date"),
+                                     "balance_basis": "average_prior_quarter_and_current_when_available" if ratio_prior else "current_ending_balances"}}
+        if q4.pop("bank_revenue_drivers", None) is not None:
+            _note(q4, "standalone_bank_drivers_unavailable", "Annual revenue-driver breakdown withheld from synthesized Q4.")
         q4.pop("metrics_3m", None)
         if broken:
             _note(q4, "basis_break", "The 10-K restated prior periods (e.g. a spin-off) "
@@ -4667,9 +4790,9 @@ def get_fmp_shaped_history(ticker: str, *, period: str = "annual", limit: int = 
 
         # newest-first by report period end
         results.sort(key=lambda r: (r.get("filing_info") or {}).get("report_date") or "", reverse=True)
-        # Per-share history onto the newest share basis BEFORE any quarter
-        # arithmetic — a Q4 or decumulated quarter that straddles a split
-        # otherwise mixes pre- and post-split EPS.
+        # Preserve each filing's reported share basis. Nonadditive EPS and
+        # weighted shares come only from direct period facts, never subtraction
+        # or a ratio-inferred split transformation.
         results = _split_adjust(results)
         is_foreign = False
         if is_q:

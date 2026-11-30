@@ -11,6 +11,7 @@ annual/quarterly financial data).
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any
 
@@ -50,7 +51,6 @@ def get_fx_rate(from_currency: str, to_currency: str = "USD") -> float | None:
         return rate
 
     # Fallback: try inverse
-    inverse_pair = f"{to_currency}{from_currency}"
     inv_rate = _fetch_fmp(to_currency, from_currency)
     if inv_rate is not None and inv_rate > 0:
         rate = 1.0 / inv_rate
@@ -102,17 +102,108 @@ def _fetch_fallback(from_ccy: str, to_ccy: str) -> float | None:
     return None
 
 
-def detect_currency(facts_df: Any) -> str:
+def currency_from_unit(unit: Any) -> str | None:
+    """Monetary numerator of an XBRL unit; shares and pure are not currencies."""
+    from sec_mcp.facts.selection import unit_currency
+
+    return unit_currency(unit)
+
+
+def _statement_currency(facts_df: Any, unit_column: str) -> str | None:
+    """Currency shared by independent current financial-statement concepts.
+
+    A note's exercise price or foreign-currency loan is not presentation
+    evidence. Require an exact period, at least two concepts across two
+    statements, and a unique currency common to every eligible anchor. Dual
+    presentation/convenience columns remain ambiguous; no voting by frequency.
+    """
+    import pandas as pd
+
+    from sec_mcp.facts.selection import local_name
+
+    attrs = getattr(facts_df, "attrs", {})
+    end = pd.to_datetime(attrs.get("period_end") or attrs.get("filing_report_date"), errors="coerce")
+    if pd.isna(end) or not {"concept", "end"}.issubset(facts_df.columns):
+        return None
+    groups = {
+        "balance": {"Assets", "Liabilities", "StockholdersEquity", "Equity",
+                    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                    "CashAndCashEquivalents", "CashAndCashEquivalentsAtCarryingValue"},
+        "income": {"Revenue", "Revenues", "SalesRevenueNet", "NetIncomeLoss", "ProfitLoss",
+                   "ProfitLossAttributableToOwnersOfParent", "NetIncomeLossAvailableToCommonStockholdersBasic",
+                   "RevenueFromContractWithCustomerExcludingAssessedTax",
+                   "RevenueFromContractWithCustomerIncludingAssessedTax",
+                   "RevenueFromContractsWithCustomers", "RevenuesNetOfInterestExpense"},
+        "cashflow": {"NetCashProvidedByUsedInOperatingActivities",
+                     "CashFlowsFromUsedInOperatingActivities"},
+    }
+    family = {concept: group for group, concepts in groups.items() for concept in concepts}
+    frame = facts_df.copy()
+    frame["_concept"] = frame["concept"].map(local_name)
+    frame = frame[frame["_concept"].isin(family)
+                  & pd.to_datetime(frame["end"], errors="coerce").eq(end)]
+    if attrs.get("accession") and "accn" in frame.columns:
+        frame = frame[frame["accn"].eq(attrs["accession"])]
+    for column in ("dimensions", "dimension", "segments", "segment"):
+        if column in frame.columns:
+            frame = frame[frame[column].map(lambda v: v is None or
+                          (isinstance(v, (dict, list, tuple)) and not v) or
+                          (not isinstance(v, (dict, list, tuple)) and (pd.isna(v) or str(v).strip() == "")))]
+    if frame.empty:
+        return None
+    starts = pd.to_datetime(frame.get("start", pd.Series(index=frame.index, dtype=object)), errors="coerce")
+    days = (end - starts).dt.days
+    annual = str(attrs.get("form_type") or "").upper() in {"10-K", "10-K/A", "20-F", "20-F/A", "40-F"}
+    duration_ok = days.between(340, 400) if annual else days.between(65, 295)
+    is_balance = frame["_concept"].map(family).eq("balance")
+    frame = frame[(is_balance & starts.isna()) | (~is_balance & starts.notna() & duration_ok)].copy()
+    frame["_currency"] = frame[unit_column].map(currency_from_unit)
+    # Anchor totals are monetary amounts, never monetary-per-share units.
+    frame = frame[frame["_currency"].notna() & ~frame[unit_column].astype(str).str.contains("/", regex=False)]
+    by_concept = frame.groupby("_concept")["_currency"].agg(set).to_dict()
+    if len(by_concept) < 2 or len({family[c] for c in by_concept}) < 2:
+        return None
+    currency_families: dict[str, set[str]] = {}
+    for concept, currencies in by_concept.items():
+        for currency in currencies:
+            currency_families.setdefault(currency, set()).add(family[concept])
+    if sum(len(statements) >= 2 for statements in currency_families.values()) > 1:
+        # Partial convenience columns must not win simply because the native
+        # currency omitted one tag. Both have independent statement support.
+        return None
+    candidates = set.intersection(*by_concept.values())
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def detect_currency(facts_df: Any, *, strict: bool = False) -> str | None:
     """Detect the primary reporting currency from an XBRL facts DataFrame.
 
-    Looks at the 'units' column and finds the most common ISO currency code.
-    Returns 'USD' if undetermined.
+    Strict extraction uses declared, accession-scoped metadata or an
+    unambiguous monetary unit. Frequency is not evidence of presentation
+    currency: a USD convenience column can have as many facts as native units.
+    The legacy default is retained for callers outside the extraction engine.
     """
     if facts_df is None or facts_df.empty:
-        return "USD"
+        return None if strict else "USD"
 
-    if "units" not in facts_df.columns:
-        return "USD"
+    unit_column = "units" if "units" in facts_df.columns else "unit"
+    if unit_column not in facts_df.columns:
+        return None if strict else "USD"
+
+    if strict:
+        financial = facts_df
+        if "taxonomy" in financial.columns:
+            standard = financial[financial["taxonomy"].isin(["us-gaap", "ifrs-full"])]
+            if not standard.empty:
+                financial = standard
+        units = {currency_from_unit(u) for u in financial[unit_column].dropna()}
+        units.discard(None)
+        attrs = getattr(facts_df, "attrs", {})
+        declared = attrs.get("reporting_currency") or attrs.get("declared_currency")
+        if declared:
+            declared = str(declared).strip().upper()
+            return declared if declared in units else None
+        return next(iter(units)) if len(units) == 1 else _statement_currency(financial, unit_column)
 
     # Known ISO currency codes that appear in XBRL units
     iso_currencies = {
@@ -124,7 +215,7 @@ def detect_currency(facts_df: Any) -> str:
         # IFRS variants sometimes use iso4217 prefix
     }
 
-    units = facts_df["units"].dropna().astype(str)
+    units = facts_df[unit_column].dropna().astype(str)
     # Filter to only currency units (not "shares", "pure", etc.)
     currency_units = units[units.isin(iso_currencies)]
 
@@ -155,7 +246,7 @@ def convert_metrics_to_usd(
         return metrics, 1.0
 
     rate = get_fx_rate(reporting_currency, "USD")
-    if rate is None:
+    if rate is None or not math.isfinite(rate) or rate <= 0:
         log.warning("No FX rate for %s→USD, returning unconverted", reporting_currency)
         return metrics, None
 

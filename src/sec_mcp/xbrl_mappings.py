@@ -729,12 +729,8 @@ EBITDA_COMPONENTS: list[ConceptEntry] = [
 
 TOTAL_ASSETS: list[ConceptEntry] = [
     ConceptEntry("Assets", "Total Assets"),
-    ConceptEntry("AssetsNet", "Net Assets"),
     ConceptEntry("TotalAssets", "Total Assets (alt tag)"),
-    # IFRS
-    ConceptEntry("NoncurrentAssets", "Noncurrent Assets"),
-    # Insurance / bank
-    ConceptEntry("InvestmentsAndCash", "Investments and Cash"),
+    # Net assets, noncurrent assets, and investments/cash are not total assets.
 ]
 
 CURRENT_ASSETS: list[ConceptEntry] = [
@@ -748,7 +744,8 @@ TOTAL_LIABILITIES: list[ConceptEntry] = [
     ConceptEntry("TotalLiabilities", "Total Liabilities (alt tag)"),
     # LiabilitiesAndStockholdersEquity deliberately EXCLUDED: filers without
     # a "Total liabilities" subtotal (common for utilities) would get L+E
-    # served as liabilities. extract_financials derives A − E − NCI instead.
+    # served as liabilities. Only current + noncurrent liability totals may
+    # be combined when the reported consolidated subtotal is unavailable.
     # NoncurrentLiabilities likewise excluded — it's a subtotal, not a total.
 ]
 
@@ -760,25 +757,18 @@ CURRENT_LIABILITIES: list[ConceptEntry] = [
 
 STOCKHOLDERS_EQUITY: list[ConceptEntry] = [
     ConceptEntry("StockholdersEquity", "Stockholders' Equity"),
-    ConceptEntry("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-                 "Total Equity (incl. NCI)"),
-    ConceptEntry("Equity", "Equity"),
-    ConceptEntry("CommonStockholdersEquity", "Common Stockholders' Equity"),
-    ConceptEntry("MembersEquity", "Members' Equity (partnerships)"),
-    ConceptEntry("PartnersCapital", "Partners' Capital"),
-    ConceptEntry("TotalEquity", "Total Equity"),
-    ConceptEntry("TotalStockholdersEquity", "Total Stockholders' Equity"),
-    # IFRS
     ConceptEntry("EquityAttributableToOwnersOfParent", "IFRS Equity Attributable to Parent"),
     ConceptEntry("EquityAttributableToParent", "IFRS Equity to Parent (alt)"),
+    ConceptEntry("MembersEquity", "Members' Equity (partnerships)"),
+    ConceptEntry("PartnersCapital", "Partners' Capital"),
+    ConceptEntry("TotalStockholdersEquity", "Total Stockholders' Equity"),
+    # Consolidated equity and common-only equity have different scopes.
 ]
 
 # Noncontrolling (minority) interests — needed for the A = L + E_parent + NCI
 # identity; without it the balance-sheet check "repairs" correct parent equity.
 MINORITY_INTEREST: list[ConceptEntry] = [
     ConceptEntry("MinorityInterest", "Noncontrolling Interest"),
-    ConceptEntry("RedeemableNoncontrollingInterestEquityCarryingAmount",
-                 "Redeemable NCI"),
     # IFRS
     ConceptEntry("NoncontrollingInterests", "IFRS Noncontrolling Interests"),
 ]
@@ -788,7 +778,6 @@ TOTAL_EQUITY: list[ConceptEntry] = [
                  "Total Equity (incl. NCI)"),
     ConceptEntry("Equity", "Equity"),
     ConceptEntry("StockholdersEquity", "Stockholders' Equity"),
-    ConceptEntry("LiabilitiesAndStockholdersEquity", "Liabilities & Stockholders' Equity"),
     # IFRS
     ConceptEntry("TotalEquity", "IFRS Total Equity"),
 ]
@@ -839,13 +828,15 @@ SHORT_TERM_DEBT: list[ConceptEntry] = [
 ]
 
 CASH_AND_EQUIVALENTS: list[ConceptEntry] = [
-    ConceptEntry("CashAndCashEquivalentsAtCarryingValue",
-                 "Cash and Cash Equivalents"),
-    ConceptEntry("CashCashEquivalentsAndShortTermInvestments",
-                 "Cash, Equivalents & Short-Term Investments"),
-    ConceptEntry("Cash", "Cash"),
-    # IFRS
+    ConceptEntry("CashAndCashEquivalentsAtCarryingValue", "Cash and Cash Equivalents"),
     ConceptEntry("CashAndCashEquivalents", "IFRS Cash and Equivalents"),
+    # Cash alone and cash plus short-term investments do not establish this total.
+]
+
+# Redeemable interests are outside permanent NCI/equity in US GAAP.
+# Keep them separate so validation never adds them twice to parent equity.
+REDEEMABLE_NONCONTROLLING_INTEREST: list[ConceptEntry] = [
+    ConceptEntry("RedeemableNoncontrollingInterestEquityCarryingAmount", "Redeemable NCI (mezzanine)"),
 ]
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1543,6 +1534,7 @@ CONCEPT_MAP: dict[str, list[ConceptEntry]] = {
     "stockholders_equity": STOCKHOLDERS_EQUITY,
     "total_equity": TOTAL_EQUITY,
     "minority_interest": MINORITY_INTEREST,
+    "redeemable_noncontrolling_interest": REDEEMABLE_NONCONTROLLING_INTEREST,
     "long_term_debt": LONG_TERM_DEBT,
     "short_term_debt": SHORT_TERM_DEBT,
     "cash_and_equivalents": CASH_AND_EQUIVALENTS,

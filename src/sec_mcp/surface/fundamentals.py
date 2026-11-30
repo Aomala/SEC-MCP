@@ -21,7 +21,7 @@ import logging
 import time
 
 # optional cross-check + segment-series providers
-from sec_mcp import fmp_client, polygon_client
+from sec_mcp import polygon_client
 from sec_mcp.config import get_config
 
 # XBRL extraction engine + multi-period history
@@ -257,70 +257,34 @@ def _cross_check(ticker: str, latest: dict) -> dict:
 
 
 def _segments_block(ticker: str, period: str = "annual") -> dict:
-    """Latest geographic + product revenue split, chart-ready, plus a
-    multi-period geographic series when FMP is configured.
+    """Verified chart views plus explicitly non-additive individual facts.
 
-    Primary source: dimensional XBRL parsed from the filing itself
-    (graph/segments.py) — companyfacts strips dimensions, so that's the
-    only authoritative segment source. `period` selects the source filing:
-    annual → 10-K/20-F, quarterly/ttm → 10-Q/6-K. `sourceMeta` echoes which
-    filing the breakdown came from (formType/fiscalPeriod/reportDate/currency).
+    Percentages come from the same source context as the rows. Unsupported
+    periods or partitions never fall back to annual revenue or FMP arrays.
     """
-    # Map the requested period to the segment source filing's form
-    seg_form = "10-Q" if period in ("quarterly", "ttm") else "10-K"
-    seg_fmp_period = "quarter" if period in ("quarterly", "ttm") else "annual"
-    out: dict = {"geographic": [], "product": [], "segmentSeries": None,
-                 "sourceMeta": None}
-    # Total revenue gives each slice its percentage (chart labels)
-    import contextlib
-    total = None
-    with contextlib.suppress(Exception):                   # pct is best-effort
-        total = (extract_financials(ticker) or {}).get("metrics", {}).get("revenue")
+    from sec_mcp.graph.segment_contract import verified_segment_payload
+    from sec_mcp.graph.segments import get_dimensional_segments
+    from sec_mcp.sec_client import get_sec_client
 
-    def _shape(rows: list[dict]) -> list[dict]:
-        """[{segment, value}] → [{name, value, pct}] sorted big → small."""
-        shaped = [{"name": r.get("segment") or r.get("name"),
-                   "value": r.get("value"),
-                   "pct": round(r["value"] / total * 100, 1)
-                          if (total and r.get("value") is not None) else None}
-                  for r in rows if r.get("value") is not None]
-        shaped.sort(key=lambda s: -(s["value"] or 0))
-        return shaped
-
+    out = {"geographic": [], "product": [], "segmentSeries": None,
+           "sourceMeta": None, "verifiedFacts": {"product": [], "geographic": []}}
+    if period not in {"annual", "quarter", "quarterly", "ttm"}:
+        out["sourceMeta"] = {"availability": "unavailable", "reason": "Unsupported segment period"}
+        return out
+    requested = "annual" if period == "annual" else "quarter"
     try:
-        # Dimensional XBRL from the period's filing (authoritative)
-        from sec_mcp.graph.segments import get_dimensional_segments
-        dims = get_dimensional_segments(ticker, form_type=seg_form) or {}
-        out["product"] = _shape(dims.get("segments") or [])
-        out["geographic"] = _shape(dims.get("geographic_segments") or [])
-        out["sourceMeta"] = dims.get("source_meta")        # which filing it came from
+        cik = get_sec_client().resolve_cik(ticker.upper(), prefer_current=True)
+        dims = get_dimensional_segments(ticker, form_type="10-K" if requested == "annual" else "10-Q") or {}
+        out["sourceMeta"] = dims.get("source_meta")
+        for public, key in (("product", "segments"), ("geographic", "geographic_segments")):
+            valid = verified_segment_payload(dims, ticker.upper(), requested, key, expected_cik=cik)
+            if valid:
+                out[public] = [{**row, "name": row.get("segment")} for row in valid[key]]
+            out["verifiedFacts"][public] = [{**row, "name": row.get("segment"), "pct": None,
+                "chartEligible": False} for row in (dims.get("verifiedFacts") or {}).get(key, [])]
     except Exception as exc:
-        log.debug("dimensional segments failed for %s: %s", ticker, exc)
-    try:
-        # FMP fallback fills whichever breakdown XBRL didn't provide
-        if (not out["geographic"] or not out["product"]) and get_config().fmp_api_key:
-            if not out["geographic"]:
-                geo = fmp_client.get_geo_segments(ticker, period=seg_fmp_period, limit=1) or []
-                if geo:
-                    out["geographic"] = _shape(
-                        [{"name": s.get("name"), "value": s.get("value")}
-                         for s in (geo[0].get("segments") or [])])
-            if not out["product"]:
-                prod = fmp_client.get_product_segments(ticker, period=seg_fmp_period, limit=1) or []
-                if prod:
-                    out["product"] = _shape(
-                        [{"name": s.get("name"), "value": s.get("value")}
-                         for s in (prod[0].get("segments") or [])])
-    except Exception as exc:
-        log.debug("FMP segment fallback failed for %s: %s", ticker, exc)
-    try:
-        # Multi-period geographic series (FMP) — feeds stacked-area charts
-        if get_config().fmp_api_key:
-            series = fmp_client.get_geo_segments(ticker, period=seg_fmp_period, limit=5) or []
-            if series:
-                out["segmentSeries"] = {"geographic": series, "source": "fmp"}
-    except Exception as exc:
-        log.debug("FMP geo series failed for %s: %s", ticker, exc)
+        log.debug("Verified segments unavailable for %s: %s", ticker, exc)
+        out["sourceMeta"] = {"availability": "unavailable", "reason": "Verified source extraction unavailable"}
     return out
 
 

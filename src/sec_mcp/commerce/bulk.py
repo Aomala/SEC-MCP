@@ -18,6 +18,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 
+from sec_mcp.extraction_version import EXTRACTION_VERSION
+from sec_mcp.supabase_cache import _cache_key
+
 log = logging.getLogger(__name__)
 
 # Supabase caps how much a single `in.()` filter can carry; chunk to stay well
@@ -93,6 +96,7 @@ def covered_tickers(limit: int = 5000) -> list[str]:
                 client.table("financial_cache")
                 .select("ticker")
                 .eq("data_type", "financials")
+                .like("cache_key", f"{EXTRACTION_VERSION}|%")
                 .order("ticker")
                 .range(offset, offset + page_size - 1)
                 .execute()
@@ -118,7 +122,7 @@ def _fetch_cached_rows(symbols: list[str], data_type: str,
     found: dict[str, dict] = {}
     for i in range(0, len(symbols), _CHUNK):
         chunk = symbols[i:i + _CHUNK]
-        keys = [f"{t}|{data_type}|{period}||" for t in chunk]
+        keys = [_cache_key(t, data_type, period) for t in chunk]
         try:
             res = (
                 client.table("financial_cache")
@@ -217,6 +221,7 @@ def coverage_report() -> dict:
                 .select("cache_key", count="exact")
                 .eq("data_type", data_type)
                 .eq("period", period)
+                .like("cache_key", f"{EXTRACTION_VERSION}|%")
                 .limit(1)
                 .execute()
             )

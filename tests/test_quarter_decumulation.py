@@ -63,12 +63,12 @@ class TestRecomputePerShare:
         assert src == "reported"
         assert (cm["eps_basic"], cm["eps_diluted"]) == (2.53, 2.49)
 
-    def test_no_shares_falls_back_to_ytd_diff(self):
+    def test_ytd_eps_difference_is_not_a_standalone_eps_measure(self):
         cm = {"net_income": 1000.0, "eps_basic": 7.5, "eps_diluted": 7.4}
         _recompute_derived_quarter_metrics(
             cm, prior_eps={"eps_basic": 5.0, "eps_diluted": 4.95})
-        assert cm["eps_basic"] == 2.5
-        assert cm["eps_diluted"] == pytest.approx(2.45)
+        assert cm["eps_basic"] is None
+        assert cm["eps_diluted"] is None
 
     def test_no_shares_no_neighbour_nulls_eps(self):
         """The YTD eps must NOT survive when there is nothing to rebuild from."""
@@ -86,12 +86,12 @@ class TestRecomputePerShare:
         assert cm["eps_basic"] is None
         assert cm["eps_diluted"] is None
 
-    def test_negative_ni_negative_diff_is_kept(self):
+    def test_negative_eps_cannot_be_decumulated_either(self):
         cm = {"net_income": -500.0, "eps_basic": -1.0, "eps_diluted": -1.0}
         _recompute_derived_quarter_metrics(
             cm, prior_eps={"eps_basic": 0.25, "eps_diluted": 0.25})
-        assert cm["eps_basic"] == -1.25
-        assert cm["eps_diluted"] == -1.25
+        assert cm["eps_basic"] is None
+        assert cm["eps_diluted"] is None
 
     def test_ebitda_rebuilt_from_row_components_signed_tax(self):
         """QCOM Q2 FY26: −5.1B tax benefit — abs(tax) had EBITDA at 113% of
@@ -140,13 +140,13 @@ class TestDecumulation:
 
     def test_decumulated_rows_never_keep_ytd_eps(self):
         """The core BUG-1 regression: eps on a standalone_decumulated row must
-        be the standalone value (here via YTD diff), never the YTD input."""
+        be reported for the standalone period, never a YTD EPS difference."""
         rows = _decumulate_quarters_inmemory(_three_quarters())
         q3, q2, _ = rows
-        assert q2["metrics"]["eps_basic"] == pytest.approx(1.5)   # 2.5 − 1.0
-        assert q2["metrics"]["eps_diluted"] == pytest.approx(1.47)
-        assert q3["metrics"]["eps_basic"] == pytest.approx(2.0)   # 4.5 − 2.5
-        assert q3["metrics"]["eps_diluted"] == pytest.approx(1.96)
+        assert q2["metrics"]["eps_basic"] is None
+        assert q2["metrics"]["eps_diluted"] is None
+        assert q3["metrics"]["eps_basic"] is None
+        assert q3["metrics"]["eps_diluted"] is None
         for r in (q2, q3):
             assert r["metrics"]["eps_basic"] not in (2.5, 4.5), "YTD eps leaked"
 
@@ -229,18 +229,18 @@ class TestQ4Synthesis:
         assert q4["fiscal_year"] == 2025  # the quarters' label, not the 10-K's
         assert q4["metrics"]["revenue"] == pytest.approx(140.0)  # 500 − 360
         assert q4["metrics"]["net_income"] == pytest.approx(20.0)
-        # eps = FY − Σ(standalone Q1-3) = FY − Q3-YTD, never the FY value
-        assert q4["metrics"]["eps_basic"] == pytest.approx(2.0)   # 6.5 − 4.5
-        assert q4["metrics"]["eps_diluted"] == pytest.approx(1.96)
+        # FY/YTD EPS are nonadditive and cannot establish quarter EPS.
+        assert q4["metrics"]["eps_basic"] is None
+        assert q4["metrics"]["eps_diluted"] is None
         assert q4["metrics"]["eps_basic"] != 6.5, "FY eps leaked into Q4 row"
 
-    def test_q4_eps_prefers_ni_over_shares(self, patched_annual):
+    def test_q4_eps_never_uses_ending_shares(self, patched_annual):
         rows = _decumulate_quarters_inmemory(_three_quarters())
         patched_annual("2026-01-31", revenue=500.0, net_income=65.0,
                        shares_outstanding=10.0, eps_basic=6.5, eps_diluted=6.37)
         out = _synthesize_q4("TEST", rows)
         q4 = [r for r in out if r.get("quality") == "q4_synthesized"][0]
-        assert q4["metrics"]["eps_basic"] == pytest.approx(2.0)  # 20 / 10
+        assert q4["metrics"]["eps_basic"] is None
 
     def test_no_10k_in_window_no_q4(self, patched_annual):
         rows = _decumulate_quarters_inmemory(_three_quarters())

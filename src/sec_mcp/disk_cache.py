@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from sec_mcp.extraction_version import EXTRACTION_VERSION
+
 log = logging.getLogger(__name__)
 
 CACHE_DIR = Path.home() / ".sec_mcp_cache"
@@ -22,7 +24,7 @@ CACHE_TTL = 86400 * 7  # 7 days
 
 
 def _path(ticker: str, accession: str) -> Path:
-    safe = accession.replace("-", "_").replace("/", "_")
+    safe = f"{accession}#{EXTRACTION_VERSION}".replace("-", "_").replace("/", "_")
     return CACHE_DIR / ticker.upper() / f"{safe}.json"
 
 
